@@ -106,12 +106,9 @@ std::vector<std::pair<double, double>> offsetPolygon(
   return out;
 }
 
-// Mechanism 2's opponent disk only needs to be bigger than mechanism 1's own
-// (much smaller) footprint-clearance margins when the opponent is actually
-// closing fast enough that a static costmap snapshot would miss it - see
-// opponent_speed_deadband_m_s_'s comment in the header. Ramps the disk's
-// extra margins linearly from 0 (stationary - mechanism 1 alone governs) to
-// the full configured values (fast-moving - mechanism 2 governs).
+// The opponent's extra safety / caution margins grow with its speed: 0 when
+// parked, the full configured values at or above full_effect_m_s (see
+// opponent_speed_deadband_m_s_ in the header).
 void opponentDiskMargins(
   double obstacle_vx, double obstacle_vy,
   double opponent_safety_margin_m, double avoidance_caution_margin_m,
@@ -188,6 +185,7 @@ void PurePursuitController::configure(
   node_->declare_parameter(plugin_name_ + ".lookahead_topic", lookahead_topic_);
   node_->declare_parameter(plugin_name_ + ".publish_opponent_debug", publish_opponent_debug_);
   node_->declare_parameter(plugin_name_ + ".opponent_debug_topic", opponent_debug_topic_);
+  node_->declare_parameter(plugin_name_ + ".opponent_estimate_topic", opponent_estimate_topic_);
   node_->declare_parameter(plugin_name_ + ".publish_footprint_debug", publish_footprint_debug_);
   node_->declare_parameter(plugin_name_ + ".footprint_debug_topic", footprint_debug_topic_);
   node_->declare_parameter(plugin_name_ + ".local_avoidance_enabled", local_avoidance_enabled_);
@@ -198,10 +196,6 @@ void PurePursuitController::configure(
   node_->declare_parameter(plugin_name_ + ".avoidance_vx_samples", avoidance_vx_samples_);
   node_->declare_parameter(plugin_name_ + ".avoidance_vy_samples", avoidance_vy_samples_);
   node_->declare_parameter(plugin_name_ + ".avoidance_wz_samples", avoidance_wz_samples_);
-  node_->declare_parameter(
-    plugin_name_ + ".avoidance_obstacle_cost_threshold", avoidance_obstacle_cost_threshold_);
-  node_->declare_parameter(
-    plugin_name_ + ".avoidance_unknown_is_obstacle", avoidance_unknown_is_obstacle_);
   node_->declare_parameter(plugin_name_ + ".avoidance_min_clearance_m", avoidance_min_clearance_m_);
   node_->declare_parameter(
     plugin_name_ + ".avoidance_caution_margin_m", avoidance_caution_margin_m_);
@@ -209,7 +203,6 @@ void PurePursuitController::configure(
   node_->declare_parameter(plugin_name_ + ".avoidance_weight_smooth", avoidance_weight_smooth_);
   node_->declare_parameter(plugin_name_ + ".avoidance_weight_obstacle", avoidance_weight_obstacle_);
   node_->declare_parameter(plugin_name_ + ".opponent_prediction_enabled", opponent_prediction_enabled_);
-  node_->declare_parameter(plugin_name_ + ".opponent_tracking_radius_m", opponent_tracking_radius_m_);
   node_->declare_parameter(plugin_name_ + ".opponent_radius_m", opponent_radius_m_);
   node_->declare_parameter(plugin_name_ + ".opponent_safety_margin_m", opponent_safety_margin_m_);
   node_->declare_parameter(
@@ -224,12 +217,6 @@ void PurePursuitController::configure(
     plugin_name_ + ".opponent_speed_limit_min_scale", opponent_speed_limit_min_scale_);
   node_->declare_parameter(
     plugin_name_ + ".opponent_estimate_timeout_s", opponent_estimate_timeout_s_);
-  node_->declare_parameter(
-    plugin_name_ + ".opponent_velocity_deadband_m", opponent_velocity_deadband_m_);
-  node_->declare_parameter(
-    plugin_name_ + ".opponent_velocity_smoothing", opponent_velocity_smoothing_);
-  node_->declare_parameter(
-    plugin_name_ + ".opponent_velocity_max_m_s", opponent_velocity_max_m_s_);
   node_->declare_parameter(
     plugin_name_ + ".opponent_tracking_rate_hz", opponent_tracking_rate_hz_);
 
@@ -288,6 +275,7 @@ void PurePursuitController::configure(
   node_->get_parameter(plugin_name_ + ".lookahead_topic", lookahead_topic_);
   node_->get_parameter(plugin_name_ + ".publish_opponent_debug", publish_opponent_debug_);
   node_->get_parameter(plugin_name_ + ".opponent_debug_topic", opponent_debug_topic_);
+  node_->get_parameter(plugin_name_ + ".opponent_estimate_topic", opponent_estimate_topic_);
   node_->get_parameter(plugin_name_ + ".publish_footprint_debug", publish_footprint_debug_);
   node_->get_parameter(plugin_name_ + ".footprint_debug_topic", footprint_debug_topic_);
   node_->get_parameter(plugin_name_ + ".local_avoidance_enabled", local_avoidance_enabled_);
@@ -297,17 +285,12 @@ void PurePursuitController::configure(
   node_->get_parameter(plugin_name_ + ".avoidance_vx_samples", avoidance_vx_samples_);
   node_->get_parameter(plugin_name_ + ".avoidance_vy_samples", avoidance_vy_samples_);
   node_->get_parameter(plugin_name_ + ".avoidance_wz_samples", avoidance_wz_samples_);
-  node_->get_parameter(
-    plugin_name_ + ".avoidance_obstacle_cost_threshold", avoidance_obstacle_cost_threshold_);
-  node_->get_parameter(
-    plugin_name_ + ".avoidance_unknown_is_obstacle", avoidance_unknown_is_obstacle_);
   node_->get_parameter(plugin_name_ + ".avoidance_min_clearance_m", avoidance_min_clearance_m_);
   node_->get_parameter(plugin_name_ + ".avoidance_caution_margin_m", avoidance_caution_margin_m_);
   node_->get_parameter(plugin_name_ + ".avoidance_weight_goal", avoidance_weight_goal_);
   node_->get_parameter(plugin_name_ + ".avoidance_weight_smooth", avoidance_weight_smooth_);
   node_->get_parameter(plugin_name_ + ".avoidance_weight_obstacle", avoidance_weight_obstacle_);
   node_->get_parameter(plugin_name_ + ".opponent_prediction_enabled", opponent_prediction_enabled_);
-  node_->get_parameter(plugin_name_ + ".opponent_tracking_radius_m", opponent_tracking_radius_m_);
   node_->get_parameter(plugin_name_ + ".opponent_radius_m", opponent_radius_m_);
   node_->get_parameter(plugin_name_ + ".opponent_safety_margin_m", opponent_safety_margin_m_);
   node_->get_parameter(
@@ -323,18 +306,13 @@ void PurePursuitController::configure(
   node_->get_parameter(
     plugin_name_ + ".opponent_estimate_timeout_s", opponent_estimate_timeout_s_);
   node_->get_parameter(
-    plugin_name_ + ".opponent_velocity_deadband_m", opponent_velocity_deadband_m_);
-  node_->get_parameter(
-    plugin_name_ + ".opponent_velocity_smoothing", opponent_velocity_smoothing_);
-  node_->get_parameter(
-    plugin_name_ + ".opponent_velocity_max_m_s", opponent_velocity_max_m_s_);
-  node_->get_parameter(
     plugin_name_ + ".opponent_tracking_rate_hz", opponent_tracking_rate_hz_);
   has_obstacle_estimate_ = false;
   obstacle_vx_ = obstacle_vy_ = 0.0;
 
   if (publish_lookahead_point_) {
     lookahead_pub_ = node_->create_publisher<geometry_msgs::msg::PointStamped>(lookahead_topic_, 10);
+    plan_pub_ = node_->create_publisher<nav_msgs::msg::Path>("/debug/controller_plan", 10);
   }
   if (publish_opponent_debug_) {
     opponent_debug_pub_ = node_->create_publisher<visualization_msgs::msg::MarkerArray>(
@@ -344,6 +322,13 @@ void PurePursuitController::configure(
     footprint_debug_pub_ = node_->create_publisher<visualization_msgs::msg::MarkerArray>(
       footprint_debug_topic_, 10);
   }
+
+  opponent_sub_ = node_->create_subscription<nav_msgs::msg::Odometry>(
+    opponent_estimate_topic_, rclcpp::QoS(10),
+    [this](nav_msgs::msg::Odometry::SharedPtr msg) {
+      std::lock_guard<std::mutex> lk(obstacle_mutex_);
+      opponent_msg_ = msg;
+    });
 
   speed_limit_scale_ = 1.0;
   last_closest_index_ = 0;
@@ -393,6 +378,7 @@ void PurePursuitController::activate()
   }
   if (lookahead_pub_) {
     lookahead_pub_->on_activate();
+    if (plan_pub_) {plan_pub_->on_activate();}
   }
   if (opponent_debug_pub_) {
     opponent_debug_pub_->on_activate();
@@ -413,6 +399,7 @@ void PurePursuitController::deactivate()
   was_cancelled_ = true;
   if (lookahead_pub_) {
     lookahead_pub_->on_deactivate();
+    if (plan_pub_) {plan_pub_->on_deactivate();}
   }
   if (opponent_debug_pub_) {
     opponent_debug_pub_->on_deactivate();
@@ -430,6 +417,9 @@ void PurePursuitController::setPlan(const nav_msgs::msg::Path & path)
 {
   global_plan_ = path;
   last_closest_index_ = 0;
+  if (plan_pub_ && plan_pub_->is_activated()) {
+    plan_pub_->publish(path);
+  }
   updateApproachAxis();
   // A new plan means a new goal to drive, even if a previous one was
   // cancelled - without this, was_cancelled_ stays latched true from the
@@ -689,16 +679,12 @@ rcl_interfaces::msg::SetParametersResult PurePursuitController::onParameterUpdat
     else if (key == "avoidance_vx_samples") {avoidance_vx_samples_ = static_cast<int>(p.as_int());}
     else if (key == "avoidance_vy_samples") {avoidance_vy_samples_ = static_cast<int>(p.as_int());}
     else if (key == "avoidance_wz_samples") {avoidance_wz_samples_ = static_cast<int>(p.as_int());}
-    else if (key == "avoidance_obstacle_cost_threshold") {
-      avoidance_obstacle_cost_threshold_ = static_cast<int>(p.as_int());
-    } else if (key == "avoidance_unknown_is_obstacle") {avoidance_unknown_is_obstacle_ = p.as_bool();}
     else if (key == "avoidance_min_clearance_m") {avoidance_min_clearance_m_ = p.as_double();}
     else if (key == "avoidance_caution_margin_m") {avoidance_caution_margin_m_ = p.as_double();}
     else if (key == "avoidance_weight_goal") {avoidance_weight_goal_ = p.as_double();}
     else if (key == "avoidance_weight_smooth") {avoidance_weight_smooth_ = p.as_double();}
     else if (key == "avoidance_weight_obstacle") {avoidance_weight_obstacle_ = p.as_double();}
     else if (key == "opponent_prediction_enabled") {opponent_prediction_enabled_ = p.as_bool();}
-    else if (key == "opponent_tracking_radius_m") {opponent_tracking_radius_m_ = p.as_double();}
     else if (key == "opponent_radius_m") {opponent_radius_m_ = p.as_double();}
     else if (key == "opponent_safety_margin_m") {opponent_safety_margin_m_ = p.as_double();}
     else if (key == "opponent_speed_deadband_m_s") {opponent_speed_deadband_m_s_ = p.as_double();}
@@ -711,9 +697,6 @@ rcl_interfaces::msg::SetParametersResult PurePursuitController::onParameterUpdat
       opponent_speed_limit_min_scale_ = p.as_double();
     }
     else if (key == "opponent_estimate_timeout_s") {opponent_estimate_timeout_s_ = p.as_double();}
-    else if (key == "opponent_velocity_deadband_m") {opponent_velocity_deadband_m_ = p.as_double();}
-    else if (key == "opponent_velocity_smoothing") {opponent_velocity_smoothing_ = p.as_double();}
-    else if (key == "opponent_velocity_max_m_s") {opponent_velocity_max_m_s_ = p.as_double();}
     // opponent_tracking_rate_hz intentionally not live-reconfigurable - it
     // only takes effect by recreating the timer, done in activate().
     // lookahead_topic/publish_lookahead_point intentionally not live-
@@ -966,151 +949,30 @@ bool PurePursuitController::isPathLocallyValid(size_t closest_index) const
   return true;
 }
 
-void PurePursuitController::footprintClearance(
-  double x, double y, double theta,
-  const std::vector<geometry_msgs::msg::Point> & footprint,
-  nav2_costmap_2d::Costmap2D * costmap,
-  double hard_margin, double caution_margin,
-  bool & collision, bool & caution) const
+void PurePursuitController::updateObstacleEstimate()
 {
-  collision = false;
-  caution = false;
-
-  const double c = std::cos(theta);
-  const double s = std::sin(theta);
-  std::vector<std::pair<double, double>> poly;
-  poly.reserve(footprint.size());
-  double min_x = std::numeric_limits<double>::max();
-  double max_x = std::numeric_limits<double>::lowest();
-  double min_y = std::numeric_limits<double>::max();
-  double max_y = std::numeric_limits<double>::lowest();
-  for (const auto & p : footprint) {
-    const double wx = x + c * p.x - s * p.y;
-    const double wy = y + s * p.x + c * p.y;
-    poly.emplace_back(wx, wy);
-    min_x = std::min(min_x, wx);
-    max_x = std::max(max_x, wx);
-    min_y = std::min(min_y, wy);
-    max_y = std::max(max_y, wy);
-  }
-  if (poly.size() < 3) {
-    return;
-  }
-
-  const double res = costmap->getResolution();
-  const double outer = hard_margin + caution_margin;
-  min_x -= outer;
-  max_x += outer;
-  min_y -= outer;
-  max_y += outer;
-
-  for (double gy = min_y; gy <= max_y; gy += res) {
-    for (double gx = min_x; gx <= max_x; gx += res) {
-      const double d = distanceToPolygon(gx, gy, poly);
-      if (d > outer) {
-        continue;
-      }
-      unsigned int mx = 0, my = 0;
-      if (!costmap->worldToMap(gx, gy, mx, my)) {
-        continue;  // outside the local costmap window - nothing to check against here
-      }
-      const unsigned char cost = costmap->getCost(mx, my);
-      bool is_obstacle;
-      if (cost == nav2_costmap_2d::NO_INFORMATION) {
-        is_obstacle = avoidance_unknown_is_obstacle_;
-      } else {
-        is_obstacle = static_cast<int>(cost) >= avoidance_obstacle_cost_threshold_;
-      }
-      if (!is_obstacle) {
-        continue;
-      }
-      if (d <= hard_margin) {
-        collision = true;
-        caution = true;
-        return;  // can't learn anything finer than "collides" from more cells
-      }
-      caution = true;
-    }
-  }
-}
-
-void PurePursuitController::updateObstacleEstimate(
-  double x, double y, nav2_costmap_2d::Costmap2D * costmap)
-{
-  const double res = costmap->getResolution();
-  double sum_x = 0.0, sum_y = 0.0;
-  int count = 0;
-  for (double gy = y - opponent_tracking_radius_m_; gy <= y + opponent_tracking_radius_m_; gy += res) {
-    for (double gx = x - opponent_tracking_radius_m_; gx <= x + opponent_tracking_radius_m_; gx += res) {
-      if (std::hypot(gx - x, gy - y) > opponent_tracking_radius_m_) {
-        continue;
-      }
-      unsigned int mx = 0, my = 0;
-      if (!costmap->worldToMap(gx, gy, mx, my)) {
-        continue;
-      }
-      if (costmap->getCost(mx, my) == nav2_costmap_2d::LETHAL_OBSTACLE) {
-        sum_x += gx;
-        sum_y += gy;
-        ++count;
-      }
-    }
-  }
-
+  // The opponent from opponent_node (/opponent/estimate), moved forward by
+  // its age (stamp = last sighting) so lidar + transport delay is cancelled.
+  // Older than opponent_estimate_timeout_s_ -> no estimate (no avoidance).
   const rclcpp::Time now = node_->now();
   std::lock_guard<std::mutex> lk(obstacle_mutex_);
-  if (count == 0) {
-    // No sighting this tick: keep the last known position (so a momentarily
-    // occluded obstacle doesn't just vanish from the prediction) but let
-    // the timeout below zero the velocity and eventually the whole estimate
-    // if it stays unseen.
-  } else {
-    const double ox = sum_x / count;
-    const double oy = sum_y / count;
-    if (has_obstacle_estimate_) {
-      const double est_dt = (now - obstacle_stamp_).seconds();
-      if (est_dt > 1e-3 && est_dt < opponent_estimate_timeout_s_) {
-        const double dx = ox - obstacle_x_, dy = oy - obstacle_y_;
-        // Below the deadband: almost certainly rolling-window rasterization
-        // jitter on a stationary object, not real motion (see member
-        // comment) - treat as "didn't move" rather than feeding a spurious
-        // ~(deadband/dt) m/s spike into the raw estimate below.
-        double raw_vx = std::hypot(dx, dy) > opponent_velocity_deadband_m_ ? dx / est_dt : 0.0;
-        double raw_vy = std::hypot(dx, dy) > opponent_velocity_deadband_m_ ? dy / est_dt : 0.0;
-        const double raw_speed = std::hypot(raw_vx, raw_vy);
-        if (raw_speed > opponent_velocity_max_m_s_ && raw_speed > 1e-9) {
-          raw_vx *= opponent_velocity_max_m_s_ / raw_speed;
-          raw_vy *= opponent_velocity_max_m_s_ / raw_speed;
-        }
-        const double a = clamp(opponent_velocity_smoothing_, 0.0, 1.0);
-        obstacle_vx_ = a * raw_vx + (1.0 - a) * obstacle_vx_;
-        obstacle_vy_ = a * raw_vy + (1.0 - a) * obstacle_vy_;
-        // Same filter applied to the tracked POSITION, not just velocity -
-        // the raw per-tick centroid (rolling-window rasterization jitter,
-        // see opponent_velocity_deadband_m_'s comment above) was being
-        // stored verbatim below and used as-is for the disk's own center
-        // and the predicted point, so smoothing only the velocity still
-        // left the prediction visibly jerky on screen - confirmed live.
-        obstacle_x_ = a * ox + (1.0 - a) * obstacle_x_;
-        obstacle_y_ = a * oy + (1.0 - a) * obstacle_y_;
-      } else {
-        obstacle_vx_ = obstacle_vy_ = 0.0;
-        obstacle_x_ = ox;
-        obstacle_y_ = oy;
-      }
-    } else {
-      obstacle_vx_ = obstacle_vy_ = 0.0;
-      obstacle_x_ = ox;
-      obstacle_y_ = oy;
-    }
-    obstacle_stamp_ = now;
-    has_obstacle_estimate_ = true;
+  if (!opponent_msg_) {
+    has_obstacle_estimate_ = false;
+    return;
   }
-
-  if (has_obstacle_estimate_ && (now - obstacle_stamp_).seconds() > opponent_estimate_timeout_s_) {
+  const rclcpp::Time seen(opponent_msg_->header.stamp, now.get_clock_type());
+  const double age = (now - seen).seconds();
+  if (age > opponent_estimate_timeout_s_ || age < -0.5) {
     has_obstacle_estimate_ = false;
     obstacle_vx_ = obstacle_vy_ = 0.0;
+    return;
   }
+  const double a = std::max(0.0, age);
+  obstacle_vx_ = opponent_msg_->twist.twist.linear.x;
+  obstacle_vy_ = opponent_msg_->twist.twist.linear.y;
+  obstacle_x_ = opponent_msg_->pose.pose.position.x + obstacle_vx_ * a;
+  obstacle_y_ = opponent_msg_->pose.pose.position.y + obstacle_vy_ * a;
+  has_obstacle_estimate_ = true;
 }
 
 void PurePursuitController::publishOpponentDebug(double robot_circumradius)
@@ -1313,10 +1175,6 @@ void PurePursuitController::obstacleTrackingTimerCallback()
   if (!local_avoidance_enabled_ || !costmap_ros_ || !tf_) {
     return;
   }
-  auto * costmap = costmap_ros_->getCostmap();
-  if (costmap == nullptr) {
-    return;
-  }
 
   geometry_msgs::msg::TransformStamped robot_tf;
   try {
@@ -1329,7 +1187,7 @@ void PurePursuitController::obstacleTrackingTimerCallback()
   const double y = robot_tf.transform.translation.y;
   const double theta = tf2::getYaw(robot_tf.transform.rotation);
 
-  updateObstacleEstimate(x, y, costmap);
+  updateObstacleEstimate();
 
   // Unpadded, not getRobotFootprint() - that one returns Nav2's own
   // footprint_padding_-grown polygon, a bigger triangle than the game
@@ -1364,17 +1222,13 @@ bool PurePursuitController::selectSafeVelocity(
   if (!local_avoidance_enabled_ || !costmap_ros_) {
     return true;
   }
-  auto * costmap = costmap_ros_->getCostmap();
-  if (costmap == nullptr) {
-    return true;
-  }
   // Unpadded - see the obstacleTrackingTimerCallback's comment above.
   const auto footprint = costmap_ros_->getUnpaddedRobotFootprint();
   if (footprint.size() < 3) {
     return true;
   }
 
-  updateObstacleEstimate(x, y, costmap);
+  updateObstacleEstimate();
   bool snap_has_obstacle_estimate;
   double snap_obstacle_x, snap_obstacle_y, snap_obstacle_vx, snap_obstacle_vy;
   {
@@ -1404,12 +1258,26 @@ bool PurePursuitController::selectSafeVelocity(
   // mechanism 2's disk, this reacts to proximity alone, not opponent speed,
   // so it stays in effect against a stationary opponent too (more reaction
   // room for both mechanisms as we close in, regardless of who's closing).
+  // Our footprint (boxes included) placed at a pose, in world coordinates.
+  auto footprint_at = [&footprint](double px, double py, double pyaw) {
+      const double c = std::cos(pyaw), s = std::sin(pyaw);
+      std::vector<std::pair<double, double>> poly;
+      poly.reserve(footprint.size());
+      for (const auto & p : footprint) {
+        poly.emplace_back(px + c * p.x - s * p.y, py + s * p.x + c * p.y);
+      }
+      return poly;
+    };
+  // Distance from the opponent centre to our outline now (0 = inside it).
+  double d_now = std::numeric_limits<double>::infinity();
+  if (snap_has_obstacle_estimate) {
+    d_now = distanceToPolygon(snap_obstacle_x, snap_obstacle_y, footprint_at(x, y, yaw));
+  }
+
   double proximity_speed_scale = 1.0;
   if (opponent_speed_limit_enabled_ && snap_has_obstacle_estimate) {
-    const double dist = std::hypot(snap_obstacle_x - x, snap_obstacle_y - y);
-    const double contact = robot_circumradius + opponent_radius_m_;
-    const double t = clamp(
-      (dist - contact) / std::max(1e-6, opponent_speed_limit_range_m_), 0.0, 1.0);
+    const double gap = d_now - opponent_radius_m_;
+    const double t = clamp(gap / std::max(1e-6, opponent_speed_limit_range_m_), 0.0, 1.0);
     proximity_speed_scale = opponent_speed_limit_min_scale_ +
       (1.0 - opponent_speed_limit_min_scale_) * t;
   }
@@ -1468,22 +1336,19 @@ bool PurePursuitController::selectSafeVelocity(
   double best_cost = std::numeric_limits<double>::infinity();
   bool found = false;
 
-  // Escape rule (Max: "the opponent is so close it blocks us even if we go the other way"). Once the
-  // opponent is already inside the stop distance (or our footprint already touches its costmap cells),
-  // every candidate's first step is "inside" too, moving away included, and the robot froze until
-  // the opponent left. Inside that zone a step is only a collision if it brings us CLOSER to the
-  // opponent than we are now; opening (or holding) the distance stays allowed. The local costmap
-  // holds the opponent only (see nav2 params), so the same rule applies to the footprint check.
+  // One check per candidate (opponent_node's estimate, no costmap cells):
+  // simulate horizon_s ahead and reject the candidate if the opponent's
+  // PREDICTED position (centre + velocity * t) comes within hard_clear of our
+  // outline at that step AND the step closes in on it. Moving away (or
+  // holding the distance) is always allowed, so we never freeze next to the
+  // opponent (Max: "it blocks us even if we go the other way").
+  //   hard_clear = opponent_radius + min clearance + a margin that grows with
+  //                the opponent's speed (0 when parked, full when fast)
+  //   caution    = within avoidance_caution_margin_m_ more: costs extra, so
+  //                a sidestep scores better than braking on its line.
   const double escape_eps = 1e-4;
-  double d_now = std::numeric_limits<double>::infinity();
-  bool touching_now = false;
-  if (opponent_prediction_enabled_ && snap_has_obstacle_estimate) {
-    d_now = std::hypot(snap_obstacle_x - x, snap_obstacle_y - y);
-    bool c0 = false, k0 = false;
-    footprintClearance(
-      x, y, yaw, footprint, costmap, avoidance_min_clearance_m_, avoidance_caution_margin_m_, c0, k0);
-    touching_now = c0;
-  }
+  const double hard_clear = opponent_radius_m_ + avoidance_min_clearance_m_ +
+    scaled_opponent_safety_margin;
 
   for (const auto & raw : candidates) {
     double vx = clamp(raw.vx, last_vx_world_ - max_dv, last_vx_world_ + max_dv);
@@ -1498,62 +1363,24 @@ bool PurePursuitController::selectSafeVelocity(
 
     bool collision = false;
     bool caution = false;
-    // Continuous, not binary: a flat "touched the caution ring or not" flag
-    // scores a full stop identically to a sideways dodge as long as both
-    // clear the hard threshold, so the optimizer never has a reason to
-    // prefer the dodge - confirmed by a live test where the robot
-    // correctly braked to a stop directly on the opponent's closing line
-    // and then just sat there (safe in isolation) instead of stepping
-    // aside, and a blind, non-avoiding opponent then drove into it. This
-    // margin shrinks toward 0 as the predicted opponent gets closer to the
-    // caution boundary, so a candidate that actually opens more distance
-    // scores strictly better than one that merely holds position.
+    // Smallest margin left over the horizon: graded in the cost so that a
+    // candidate opening more distance beats one that merely holds position.
     double min_opponent_margin = std::numeric_limits<double>::infinity();
-    for (int step = 1; step <= steps; ++step) {
-      const double t = step * avoidance_simulation_dt_s_;
-      const double sx = x + vx * t;
-      const double sy = y + vy * t;
-      const double syaw = yaw + wz * t;
-      // Single combined scan (footprintClearance), not two footprintCollides
-      // calls at different margins - caution_margin here is additive on top
-      // of the hard margin (matches the opponent-disk check below, and the
-      // debug rings in /debug/avoidance_footprint), not
-      // avoidance_caution_margin_m_ measured from the object boundary,
-      // which would misbehave if ever tuned below avoidance_min_clearance_m_.
-      bool step_collision = false, step_caution = false;
-      footprintClearance(
-        sx, sy, syaw, footprint, costmap,
-        avoidance_min_clearance_m_, avoidance_caution_margin_m_,
-        step_collision, step_caution);
-      // escaping: already touching the opponent's cells and this step does not close in on it
-      const bool escaping = std::isfinite(d_now) &&
-        std::hypot(snap_obstacle_x + snap_obstacle_vx * t - sx,
-                   snap_obstacle_y + snap_obstacle_vy * t - sy) >= d_now - escape_eps;
-      if (step_collision && !(touching_now && escaping)) {
-        collision = true;
-        break;
-      }
-      caution = caution || step_caution;
-      // The costmap snapshot above only has the obstacle's PAST position -
-      // against a closing obstacle that's stale by the time this step's t
-      // has elapsed. Separately check the predicted obstacle position
-      // (current position + estimated velocity * t) as a disk, so a
-      // fast-closing opponent is rejected here even though it hasn't
-      // reached that costmap cell yet.
-      if (opponent_prediction_enabled_ && snap_has_obstacle_estimate) {
+    if (opponent_prediction_enabled_ && snap_has_obstacle_estimate) {
+      for (int step = 1; step <= steps; ++step) {
+        const double t = step * avoidance_simulation_dt_s_;
         const double pred_ox = snap_obstacle_x + snap_obstacle_vx * t;
         const double pred_oy = snap_obstacle_y + snap_obstacle_vy * t;
-        const double center_dist = std::hypot(pred_ox - sx, pred_oy - sy);
-        const double stop_at = opponent_radius_m_ + scaled_opponent_safety_margin +
-          robot_circumradius;
-        if (center_dist <= stop_at && center_dist < d_now - escape_eps) {
-          collision = true;   // inside the stop disk AND closing in (escape rule above)
+        const double d = distanceToPolygon(
+          pred_ox, pred_oy, footprint_at(x + vx * t, y + vy * t, yaw + wz * t));
+        if (d <= hard_clear && d < d_now - escape_eps) {
+          collision = true;   // too close AND closing in
           break;
         }
-        if (!caution && center_dist <= stop_at + scaled_opponent_caution_margin) {
+        if (d <= hard_clear + avoidance_caution_margin_m_) {
           caution = true;
         }
-        min_opponent_margin = std::min(min_opponent_margin, center_dist - stop_at);
+        min_opponent_margin = std::min(min_opponent_margin, d - hard_clear);
       }
     }
     if (collision) {

@@ -18,7 +18,7 @@ def generate_launch_description():
 
     urdf_file  = os.path.join(description_dir, 'urdf', 'holonomic_robot.urdf')
     rviz_config = os.path.join(description_dir, 'rviz', 'robot_view.rviz')
-    nav2_params = os.path.join(bringup_dir, 'config', 'nav2_params_odom_only.yaml')
+    nav2_params = os.path.join(bringup_dir, 'config', 'nav2_params.yaml')
     map_file    = os.path.join(bringup_dir, 'maps', 'rectangle_2x3_map.yaml')
 
     with open(urdf_file, 'r') as f:
@@ -80,7 +80,7 @@ def generate_launch_description():
             }]
         ),
 
-        # ── Nav2 navigation nodes (no collision_monitor) ──────────────────────
+        # ── Nav2 navigation nodes ────────────────────────────────────────────
         Node(
             package='nav2_controller',
             executable='controller_server',
@@ -121,13 +121,17 @@ def generate_launch_description():
             parameters=[nav2_params]
         ),
 
-        # ── Collision monitor ─────────────────────────────────────────────────
+
+        # ── Opponent: the single source for the controller's safety filter ──
+        # (/opponent/estimate) and the costmaps (/opponent_marker).
         Node(
-            package='nav2_collision_monitor',
-            executable='collision_monitor',
-            name='collision_monitor',
+            package='adaptive_strategy',
+            executable='opponent_node',
+            name='opponent_node',
             output='screen',
-            parameters=[nav2_params]
+            parameters=[os.path.join(get_package_share_directory('adaptive_strategy'),
+                                     'config', 'opponent.yaml'),
+                        {'use_sim_time': use_sim_time, 'use_beacon': False}]
         ),
 
         # Lifecycle manager for navigation
@@ -145,7 +149,6 @@ def generate_launch_description():
                     'behavior_server',
                     'bt_navigator',
                     'waypoint_follower',
-                    #'collision_monitor',
                 ]
             }]
         ),

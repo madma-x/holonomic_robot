@@ -17,6 +17,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/ClusterPickability.msg"
   "srv/AlignToCluster.srv"
   "srv/MoveRelative.srv"
+  "srv/InitPose.srv"
   DEPENDENCIES geometry_msgs std_msgs
 )
 

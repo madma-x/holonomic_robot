@@ -76,13 +76,13 @@ zones:
 docks:
   Y1:  {x: 0.289, y: 1.522, yaw_deg: 180.0, box: horizontal}
   Y2:  {x: 0.280, y: 0.487, yaw_deg: 180.0, box: horizontal}
-  Y3:  {x: 0.565, y: 1.523, yaw_deg: -90.0, box: horizontal}
-  Y4:  {x: 0.572, y: 0.502, yaw_deg: 90.0, box: horizontal}
+  Y3:  {x: 0.573, y: 1.496, yaw_deg: -90.0, box: horizontal}   # Max, 2026-11-17
+  Y4:  {x: 0.560, y: 0.524, yaw_deg: 90.0, box: horizontal}   # Max, 2026-11-17
   Y5:  {x: 0.694, y: 1.000, yaw_deg: 0.0, box: horizontal}
-  YC1: {x: 0.594, y: 1.705, yaw_deg: -131.5, box: vertical}   # Max, 2026-11-10
+  YC1: {x: 0.536, y: 1.758, yaw_deg: -111.5, box: vertical}   # Max, 2026-11-17 (right box first, clears Y3)
   YC2: {x: 1.015, y: 1.311, yaw_deg: 180.0, box: vertical}    # Max, 2026-11-12
   YC3: {x: 1.022, y: 0.692, yaw_deg: 180.0, box: vertical}    # Max, 2026-11-12
-  YC4: {x: 0.640, y: 0.303, yaw_deg: 143.5, box: vertical}    # Max, 2026-11-10
+  YC4: {x: 0.591, y: 0.253, yaw_deg: 122.0, box: vertical}    # Max, 2026-11-17 (left box first, clears Y4)
 
 # Flip poses by a circle zone (Max, 2026-11-09): the robot flips the flip face (face 0) here right
 # before that circle's drop. yaw_deg = body heading. Only the flip-face stack has to be inside the

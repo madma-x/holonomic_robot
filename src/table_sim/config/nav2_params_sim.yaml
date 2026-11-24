@@ -1,14 +1,10 @@
-# Nav2 params for table_sim. Adapted from
-# robot_application/config/nav2_params_odom_only.yaml:
-#  - use_sim_time: True everywhere (sim publishes /clock)
-#  - footprint: real equilateral-triangle robot (side 0.34 m) instead of the
-#    old circular r=0.15 placeholder
-#  - controller_server publishes straight to /cmd_vel (no collision_monitor
-#    in sim - the real robot's own odom-only launch leaves it uninitialized
-#    too, so this isn't a regression)
+# Nav2 params for table_sim (the reference: tune here first).
+# The real robot uses a copy: robot_application/config/nav2_params.yaml
+# (use_sim_time False, costmap belief topic fixed) - keep both in sync.
 #  - bt_navigator BT xml paths and map_server.yaml_filename are left empty
-#    here; nav2_sim.launch.py fills them in at launch time via
-#    get_package_share_directory (no hardcoded absolute paths)
+#    here; nav2_sim.launch.py fills them in at launch time.
+#  - Opponent: opponent_node (/opponent/estimate, /opponent_marker),
+#    see docs/safety_layer.md.
 bt_navigator:
   ros__parameters:
     use_sim_time: True
@@ -59,23 +55,22 @@ controller_server:
 
     goal_checker:
       plugin: "nav2_controller::SimpleGoalChecker"
-      xy_goal_tolerance: 0.05
-      # Was 3.14 (any heading = arrived), which meant the yaw packed into
-      # every NavigateToPose goal was simply never enforced - Nav2 reported
-      # "reached" the instant position converged, regardless of which way
-      # the robot was actually facing. 10deg matches the drop-alignment rule
-      # (adaptive_strategy: dropped pile within +-10deg of the zone's own
-      # placed angle) and FollowPath's own goal_yaw_tolerance below - both
-      # must agree, or whichever is looser decides what "arrived" means.
-      yaw_goal_tolerance: 0.50   # coarse leg only: the strategy's docking stage corrects the rest
+      # ONE checker only: Nav2's default BT sends an empty goal_checker_id,
+      # which controller_server accepts only when a single checker exists.
+      # Precise (the strategy's docks are FollowPath goals checked here):
+      # tighter than strategy.yaml pick_*_tol / drop_*_tol (tightest
+      # 0.02 m / 0.035 rad). Coarse legs are unaffected: the strategy hands
+      # over to the dock at its own nav_pos_tol (0.08 m) long before this.
+      xy_goal_tolerance: 0.015
+      yaw_goal_tolerance: 0.03
       stateful: False
 
     FollowPath:
       plugin: "motion_controller::PurePursuitController"
       lookahead_dist: 0.3
-      lookahead_time: 0.6
-      min_lookahead: 0.2
-      max_lookahead: 0.8
+      lookahead_time: 0.35
+      min_lookahead: 0.15
+      max_lookahead: 0.45
       k_xy: 1.8
       # Holonomic heading control rotates toward the goal's final
       # orientation from the start of the move (not the lookahead
@@ -91,11 +86,10 @@ controller_server:
       max_wz: 3.0                # was 1.0 (the robot can do 4 rad/s, sim.yaml max_ang_vel)
       max_a: 5.0
       max_aw: 20.0
-      goal_dist_tolerance: 0.02
-      # Must stay <= goal_checker.yaw_goal_tolerance above, or the BT
-      # considers the goal reached before this controller's own terminal
-      # yaw stage (computeVelocityCommands) ever gets to run it.
-      goal_yaw_tolerance: 0.50
+      goal_dist_tolerance: 0.015       # = goal_checker xy_goal_tolerance
+      # = goal_checker.yaw_goal_tolerance: at the goal position, rotate in place
+      # until the heading is inside what the checker accepts.
+      goal_yaw_tolerance: 0.03
       # Terminal docking stage (see pure_pursuit_controller.hpp): inside
       # docking_distance of the goal, cross-track error is corrected against
       # the fixed approach line instead of the pure-pursuit lookahead point -
@@ -159,6 +153,10 @@ controller_server:
       opponent_speed_limit_enabled: true
       opponent_speed_limit_range_m: 0.8
       opponent_speed_limit_min_scale: 0.35
+      # Opponent source: opponent_node's /opponent/estimate (moved forward by its
+      # age), not the costmap cells any more - docs/safety_layer.md.
+      opponent_estimate_topic: /opponent/estimate
+      opponent_estimate_timeout_s: 0.5
       publish_lookahead_point: true
       lookahead_topic: /debug/lookahead_point
 
@@ -292,7 +290,7 @@ global_costmap:
       # (as seen from our robot) never gets swept, confirmed live as a
       # persistent trail of stale lethal blobs across most of the table.
       # Same topic/settings as local_costmap's own opponent_layer.
-      plugins: ["static_layer", "opponent_layer", "custom_objects_layer", "inflation_layer"]
+      plugins: ["static_layer", "opponent_layer", "opponent_projection_layer", "custom_objects_layer", "inflation_layer"]
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
         map_subscribe_transient_local: True
@@ -302,6 +300,18 @@ global_costmap:
         enabled: true
         topic: "/opponent_marker"
         lethal_cost: 254
+      # Where the opponent is heading: its square swept along its velocity
+      # for opponent_node's projection_horizon_s (/opponent_projection).
+      # Global costmap only, and NON-lethal (NavFn only treats >= 253 as an
+      # obstacle): the planner prefers passing behind a moving opponent
+      # instead of routing into the side it is heading for, but can still
+      # plan when our own robot is inside the projection (head-on). Not
+      # inflated (the inflation layer only grows lethal cells).
+      opponent_projection_layer:
+        plugin: "custom_objects_layer::CustomObjectsLayer"
+        enabled: true
+        topic: "/opponent_projection"
+        lethal_cost: 200
       custom_objects_layer:
         plugin: "custom_objects_layer::CustomObjectsLayer"
         enabled: true

@@ -46,6 +46,8 @@ RECORD_TOPICS = [
     '/scan', '/camera/detections',
     '/game/match_active', '/game/time_remaining',
     '/clock', '/tf', '/tf_static',
+    # path tracking (table_sim.track_check): the path the controller follows and its look-ahead point
+    '/debug/controller_plan', '/debug/lookahead_point', '/plan',
 ]
 
 
@@ -67,14 +69,14 @@ def _setup(context, *args, **kwargs):
                  'auto_start': lc('auto_start').lower() == 'true',
                  'field_file': lc('field_file'),
                  'sim_file': lc('sim_file'),
-                 # ROS-side tick/publish rate, decoupled from physics.dt (still
-                 # 0.01s internally via World.step's own substepping). Lower
-                 # than the physics step because rclpy's executor overhead
-                 # scales with (entity count x wakeup rate), and table_sim has
-                 # a lot of entities (many pubs/subs, 3 services, 1 action
-                 # server) - 50Hz here was pegging a CPU core under any
-                 # steady /cmd_vel stream.
-                 'rate': 10.0,
+                 # ROS-side tick/publish rate (/clock, /odom, TF), decoupled
+                 # from physics.dt (still 0.01s internally via World.step's
+                 # own substepping). 10Hz made the sim clock step in 0.1s, so
+                 # the 20Hz controller saw a new pose only every other cycle.
+                 # The core that 50Hz used to peg was rclpy's
+                 # MultiThreadedExecutor busy-spinning, not the sim - sim_node
+                 # is now single-threaded with the tick in its own thread.
+                 'rate': 50.0,
              }]),
         Node(package='robot_state_publisher', executable='robot_state_publisher',
              name='robot_state_publisher', output='screen',

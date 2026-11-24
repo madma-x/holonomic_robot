@@ -1,0 +1,32 @@
+aruco_node:
+  ros__parameters:
+    # ---- camera (face 0, USB, 160 deg HFOV, 720p global shutter)
+    camera_topic: "/camera/image_raw"
+    aruco_dict: 0                 # 0 = DICT_4X4_50 (Eurobot)
+    # Calibrate with `ros2 run camera_calibration cameracalibrator`. A 160 deg
+    # lens usually needs the fisheye model: set fisheye: true and 4 dist_coeffs.
+    fisheye: false
+    camera_matrix: [600.0, 0.0, 640.0,
+                    0.0, 600.0, 360.0,
+                    0.0, 0.0, 1.0]
+    dist_coeffs: [0.0, 0.0, 0.0, 0.0, 0.0]
+    # Camera pose in robot_frame (x forward, y left, z up), pitch down positive.
+    robot_frame: "base_footprint"
+    camera_offset_x: 0.12
+    camera_offset_y: 0.0
+    camera_offset_z: 0.30
+    camera_pitch_deg: 45.0
+    camera_yaw_deg: 0.0           # face 0 = +x
+
+    # ---- tags published on ~/tags (pose in robot_frame); empty = every non-table tag
+    published_tag_ids: [36, 47]
+    object_tag_size_m: 0.08       # box tags 8 x 8 cm
+
+    # ---- fixed table tags for ~/init_pose (map frame, metres). Set from the 2027 rules.
+    localization_tag_ids: [20, 21, 22, 23]
+    localization_tag_x: [0.6, 2.4, 0.6, 2.4]
+    localization_tag_y: [0.6, 0.6, 1.4, 1.4]
+    localization_tag_size_m: 0.10
+    init_max_age_s: 0.5           # newest frame with >= 2 table tags must be this recent
+    init_max_residual_m: 0.05     # reject the fit if the tags disagree more than this
+    publish_initialpose: true     # also publish the result on /initialpose

@@ -13,6 +13,7 @@
 #include "geometry_msgs/msg/twist_stamped.hpp"
 #include "nav2_core/controller.hpp"
 #include "nav2_costmap_2d/costmap_2d.hpp"
+#include "nav_msgs/msg/odometry.hpp"
 #include "nav_msgs/msg/path.hpp"
 #include "rcl_interfaces/msg/set_parameters_result.hpp"
 #include "rclcpp/rclcpp.hpp"
@@ -96,37 +97,10 @@ private:
     double desired_vx_world, double desired_vy_world, double desired_wz,
     double x, double y, double yaw, double dt,
     double & safe_vx_world, double & safe_vy_world, double & safe_wz);
-  // True if the footprint (base-frame polygon from costmap_ros_, transformed
-  // by x/y/theta) is within hard_margin of an unknown-and-treated-as-
-  // obstacle or at/above avoidance_obstacle_cost_threshold_ cell
-  // (`collision`), and separately whether it's within hard_margin +
-  // caution_margin of one (`caution`) - a single grid scan at the larger
-  // margin's bounding box, each cell's distance-to-polygon computed once
-  // and tested against both thresholds, instead of two full independent
-  // scans at different margins (what this replaced: selectSafeVelocity was
-  // calling that twice per step per candidate - ~1800 full bbox scans per
-  // control tick, the single biggest cost in a loop that was missing
-  // controller_server's 20Hz deadline). Early-exits on an actual collision
-  // (nothing finer to learn after that); still scans the rest of the cells
-  // for `caution` when no collision is found.
-  void footprintClearance(
-    double x, double y, double theta,
-    const std::vector<geometry_msgs::msg::Point> & footprint,
-    nav2_costmap_2d::Costmap2D * costmap,
-    double hard_margin, double caution_margin,
-    bool & collision, bool & caution) const;
-  // A static local-costmap snapshot under-reacts to a FAST-CLOSING obstacle:
-  // by the time a candidate's forward-simulated footprint reaches a point,
-  // the real obstacle (tracked only via its last known cell) has already
-  // moved past where the costmap still shows it - confirmed by a live test
-  // (opponent + robot closing head-on at ~0.9 m/s combined still collided
-  // with the static check alone). Tracks the centroid of nearby LETHAL
-  // cells tick-to-tick as a crude velocity estimate (no dependency on any
-  // sim-only ground truth or strategy-specific tracker - this is the only
-  // obstacle-motion signal a generic Nav2 controller plugin has), so
-  // selectSafeVelocity can check candidates against where the obstacle is
-  // predicted to BE at each future step, not just where it last was.
-  void updateObstacleEstimate(double x, double y, nav2_costmap_2d::Costmap2D * costmap);
+  // Refresh obstacle_x_/y_/vx_/vy_ from the latest /opponent/estimate,
+  // moved forward by its age (stamp = last sighting), so selectSafeVelocity
+  // checks candidates against where the opponent is predicted to be.
+  void updateObstacleEstimate();
   // RViz view of mechanism 2 (the predicted-opponent disk, independent of
   // the costmap's own inflation gradient - see chat): tracked position,
   // predicted position at the prediction horizon, and the hard-stop /
@@ -156,7 +130,7 @@ private:
   void obstacleTrackingTimerCallback();
   rclcpp::TimerBase::SharedPtr obstacle_tracking_timer_;
   double opponent_tracking_rate_hz_ {10.0};
-  // Guards obstacle_x_/y_/vx_/vy_/has_obstacle_estimate_/obstacle_stamp_,
+  // Guards obstacle_x_/y_/vx_/vy_/has_obstacle_estimate_/opponent_msg_,
   // now written from two places (computeVelocityCommands' thread and this
   // timer's callback) instead of one.
   std::mutex obstacle_mutex_;
@@ -175,6 +149,9 @@ private:
   std::shared_ptr<tf2_ros::Buffer> tf_;
   std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros_;
   rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::msg::PointStamped>::SharedPtr lookahead_pub_;
+  // the path this controller is following (setPlan: Nav2 legs and the strategy's FollowPath alike),
+  // recorded with the look-ahead point to measure path tracking in replays
+  rclcpp_lifecycle::LifecyclePublisher<nav_msgs::msg::Path>::SharedPtr plan_pub_;
   rclcpp_lifecycle::LifecyclePublisher<visualization_msgs::msg::MarkerArray>::SharedPtr opponent_debug_pub_;
   rclcpp_lifecycle::LifecyclePublisher<visualization_msgs::msg::MarkerArray>::SharedPtr footprint_debug_pub_;
 
@@ -276,50 +253,29 @@ private:
   double avoidance_simulation_dt_s_ {0.1};
   // Halved from 5/5/3 (Max's request - the single biggest cost in a loop
   // that was missing controller_server's 20Hz deadline, see
-  // footprintClearance's comment): candidate count drops from 5*5*3+2=77 to
+  // the old costmap-cell check): candidate count drops from 5*5*3+2=77 to
   // 3*3*3+2=29, keeping a centre + 2 edge samples per axis (still covers
   // "brake harder/softer" and "left/right/straight" without the full 5-wide
   // grid's finer gradations).
   int avoidance_vx_samples_ {3};
   int avoidance_vy_samples_ {3};
   int avoidance_wz_samples_ {3};
-  int avoidance_obstacle_cost_threshold_ {253};
-  // Real robot default true (its lidar clears free space, so "unknown"
-  // really does mean unexplored). Sim-only override false, same reasoning
-  // as local_path_unknown_is_invalid_ - table_sim's mast lidar never clears
-  // anything, so permanently-unknown cells must stay traversable there.
-  bool avoidance_unknown_is_obstacle_ {true};
   double avoidance_min_clearance_m_ {0.03};
   double avoidance_caution_margin_m_ {0.15};
   double avoidance_weight_goal_ {1.0};
   double avoidance_weight_smooth_ {0.3};
   double avoidance_weight_obstacle_ {0.5};
-  // Toggle for mechanism 2 (the predicted-opponent disk) independent of
-  // local_avoidance_enabled_ (mechanism 1, the costmap-cost check) - lets
-  // the two be tuned one at a time instead of always seeing their combined
-  // effect. Off: the per-step disk collision/caution check is skipped
-  // entirely and /debug/opponent_prediction publishes DELETEALL only.
+  // Off: the per-step opponent check is skipped (speed cap only) and
+  // /debug/opponent_prediction publishes DELETEALL only.
   bool opponent_prediction_enabled_ {true};
-  double opponent_tracking_radius_m_ {2.0};
   // Halved from 0.25/0.1 (Max's request - mechanism 2 was too big even at
   // full speed-scaled effect).
   double opponent_radius_m_ {0.125};
   double opponent_safety_margin_m_ {0.05};
-  // Mechanism 2 (this disk) exists only to catch a FAST-CLOSING opponent
-  // before a static costmap snapshot would (see updateObstacleEstimate) - a
-  // STATIONARY opponent is already handled by mechanism 1 (footprint vs.
-  // costmap clearance, avoidance_min_clearance_m_/avoidance_caution_margin_m_),
-  // which uses much smaller margins. Without this, mechanism 2's disk (radius
-  // opponent_radius_m_+opponent_safety_margin_m_, well past mechanism 1's
-  // reach) dominated even against a parked opponent - confirmed live: the
-  // robot gave a stationary opponent a wide, unnecessary berth that a real
-  // match's tighter stacks/zones can't afford. opponent_safety_margin_m_ and
-  // avoidance_caution_margin_m_ (as applied to the opponent disk only) are
-  // scaled by how fast the opponent is currently moving: zero extra margin
-  // at/below opponent_speed_deadband_m_s_ (so the disk collapses to bare
-  // contact radius, smaller than mechanism 1's own margins, and mechanism 1
-  // alone governs), ramping linearly to the full configured margins at/above
-  // opponent_speed_full_effect_m_s_.
+  // The safety margin around the opponent grows with its speed: none at or
+  // below opponent_speed_deadband_m_s_ (a parked opponent only gets
+  // opponent_radius_m_ + avoidance_min_clearance_m_), the full
+  // opponent_safety_margin_m_ at or above opponent_speed_full_effect_m_s_.
   double opponent_speed_deadband_m_s_ {0.1};
   double opponent_speed_full_effect_m_s_ {0.6};
   // Simple adaptive speed limit: caps max_v as the robot's distance to the
@@ -331,38 +287,24 @@ private:
   bool opponent_speed_limit_enabled_ {true};
   double opponent_speed_limit_range_m_ {0.6};
   double opponent_speed_limit_min_scale_ {0.35};
-  // No sighting for longer than this -> prediction falls back to the last
-  // known position with zero velocity (section 5: "do not assume constant
-  // velocity indefinitely", and low/no confidence should widen margin, not
-  // extrapolate forever). Also resets the estimate on too large a jump.
+  // /opponent/estimate older than this (since the last sighting) -> no
+  // opponent: the controller stops reacting to a stale position.
   double opponent_estimate_timeout_s_ {1.0};
-  // The tracked centroid comes from rasterizing a small (mast-sized)
-  // object into costmap cells - as the local costmap's rolling window
-  // re-centers on our own moving robot, that handful of cells can snap to
-  // a different grid alignment tick to tick even though the real object
-  // hasn't moved, producing a tick-to-tick centroid jump below this
-  // threshold that's quantization noise, not real motion. Confirmed live:
-  // visibly jerky predicted motion for a STATIONARY opponent, only while
-  // our own robot was moving (which is what drives the rolling-window
-  // re-centering - a stationary robot never saw this).
-  double opponent_velocity_deadband_m_ {0.04};
-  // Exponential smoothing factor for the velocity estimate (0..1): 1.0 =
-  // no smoothing (raw finite difference, the old/jerky behaviour), lower =
-  // more damping but slower to react to genuine opponent acceleration.
-  double opponent_velocity_smoothing_ {0.3};
-  // Hard clamp on the RAW instantaneous estimate before smoothing - the
-  // deadband alone didn't fully kill spikes (a single bad quantization
-  // jump still gets through to the filter input and takes several ticks
-  // to decay out under smoothing alone). Set well above any real robot's
-  // top speed so it never clips genuine motion, only quantization noise.
-  double opponent_velocity_max_m_s_ {3.0};
 
   bool has_obstacle_estimate_ {false};
   double obstacle_x_ {0.0};
   double obstacle_y_ {0.0};
   double obstacle_vx_ {0.0};
   double obstacle_vy_ {0.0};
-  rclcpp::Time obstacle_stamp_;
+
+  // The opponent comes from opponent_node (/opponent/estimate: position,
+  // velocity, header.stamp = last sighting), the single source shared with
+  // the strategy - not re-derived from costmap cells any more (that added
+  // ~0.3 s and a noisy velocity). updateObstacleEstimate() moves it forward
+  // by its age. Guarded by obstacle_mutex_.
+  std::string opponent_estimate_topic_ {"/opponent/estimate"};
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr opponent_sub_;
+  nav_msgs::msg::Odometry::SharedPtr opponent_msg_;
 
   double speed_limit_scale_ {1.0};
 };

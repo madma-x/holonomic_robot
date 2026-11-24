@@ -13,7 +13,7 @@ import math
 
 
 class OpponentEstimate:
-    __slots__ = ('x', 'y', 'sigma', 'visible', 'seen_ever', 'vx', 'vy')
+    __slots__ = ('x', 'y', 'sigma', 'visible', 'seen_ever', 'vx', 'vy', 'age')
 
     def __init__(self):
         self.x = 0.0
@@ -21,14 +21,22 @@ class OpponentEstimate:
         self.sigma = float('inf')   # position uncertainty (m), grows when unseen
         self.visible = False        # detected on the most recent scan
         self.seen_ever = False
+        # Seconds since the last actual sighting. `visible` is False on every
+        # tick without a fresh scan (strategy ticks at 20 Hz, the lidar at
+        # 10 Hz), so anything reacting to the opponent must use `recent()`.
+        self.age = float('inf')
         self.vx = 0.0                # smoothed world-frame velocity (m/s),
         self.vy = 0.0                # held (not decayed) between sightings -
         #                              only ever trust it alongside sigma.
 
+    def recent(self, max_age):
+        """Seen within the last `max_age` seconds (survives no-scan ticks)."""
+        return self.seen_ever and self.age <= max_age
+
     def as_dict(self):
         return {'x': self.x, 'y': self.y, 'sigma': self.sigma,
                 'visible': self.visible, 'seen_ever': self.seen_ever,
-                'vx': self.vx, 'vy': self.vy}
+                'vx': self.vx, 'vy': self.vy, 'age': self.age}
 
 
 class OpponentTracker:
@@ -43,7 +51,12 @@ class OpponentTracker:
 
     def update(self, obs, dt):
         """Call every tick. `obs.ranges` is None on ticks without a fresh scan."""
+        est = getattr(obs, 'opp_est', None)
+        if est is not None:                    # opponent_node already did the tracking (ROS)
+            return self.set_estimate(*est)
         self._dt_since_sighting += dt
+        if self.opp.seen_ever:
+            self.opp.age = self._dt_since_sighting
         beacon = getattr(obs, 'opp_xy', None)
         if beacon is not None:                 # external position of the opponent: always 'seen'
             return self._sighting(float(beacon[0]), float(beacon[1]))
@@ -70,6 +83,16 @@ class OpponentTracker:
 
         return self._sighting(sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
 
+    def set_estimate(self, x, y, vx, vy, sigma, age):
+        """Take a finished estimate (opponent_node's /opponent/estimate)."""
+        o = self.opp
+        o.x, o.y, o.vx, o.vy = x, y, vx, vy
+        o.sigma, o.age = sigma, age
+        o.seen_ever = True
+        o.visible = age < 0.15          # seen on (about) the latest scan
+        self._dt_since_sighting = age
+        return o
+
     def _sighting(self, cx, cy):
         # Velocity: finite difference against the last sighting (not the last
         # tick - the gap between two actual detections can span several
@@ -86,4 +109,5 @@ class OpponentTracker:
         self.opp.visible = True
         self.opp.seen_ever = True
         self._dt_since_sighting = 0.0
+        self.opp.age = 0.0
         return self.opp

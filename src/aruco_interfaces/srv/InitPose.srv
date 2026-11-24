@@ -1,0 +1,12 @@
+# Initial robot pose from the fixed table ArUco tags (aruco_localization aruco_node).
+# Succeeds only if at least 2 different localization tags (ids from the
+# node's localization_tag_ids) are seen in the same recent frame.
+# Request
+float32 max_age_s                   # newest frame must be younger than this (0 = node default)
+---
+# Response
+bool success
+string message                      # why it failed, or a summary of the fit
+geometry_msgs/PoseStamped pose      # base_footprint pose in the map frame
+int32[] tag_ids                     # localization tags used for the fit
+float32 residual_m                  # RMS fit error over the tags used

@@ -23,7 +23,7 @@ def generate_launch_description():
     # Paths
     urdf_file = os.path.join(description_dir, 'urdf', 'holonomic_robot.urdf')
     rviz_config = os.path.join(description_dir, 'rviz', 'robot_view.rviz')
-    nav2_params = os.path.join(bringup_dir, 'config', 'nav2_params_holonomic.yaml')
+    nav2_params = os.path.join(bringup_dir, 'config', 'nav2_params.yaml')
     amcl_params = os.path.join(bringup_dir, 'config', 'amcl_config.yaml')
     map_file = os.path.join(bringup_dir, 'maps', 'polygon_map.yaml')
     

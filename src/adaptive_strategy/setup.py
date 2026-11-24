@@ -24,6 +24,7 @@ setup(
     entry_points={
         'console_scripts': [
             'strategy_node = adaptive_strategy.strategy_node:main',
+            'opponent_node = adaptive_strategy.opponent_node:main',
         ],
     },
 )

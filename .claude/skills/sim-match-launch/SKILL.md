@@ -183,6 +183,18 @@ the same `BAG_DIR` from the launch step.
      --sim /Users/max/Documents/holonomic_robot/src/table_sim/config/sim.yaml
    ```
 
+4. Path tracking and pile clearance (host side, no ROS): near misses between the loaded robot
+   outline and the piles / stacks (excluding the target it is docking at), and how far the
+   robot runs off the path it follows, binned by speed and look-ahead distance:
+   ```bash
+   PYTHONPATH=/Users/max/Documents/holonomic_robot/src/table_sim python3 -m table_sim.track_check \
+     "$RUN_DIR/match.json" \
+     --field /Users/max/Documents/holonomic_robot/src/table_sim/config/field_2027.yaml \
+     --sim /Users/max/Documents/holonomic_robot/src/table_sim/config/sim.yaml
+   ```
+   Needs a bag recorded with `/debug/controller_plan` + `/debug/lookahead_point` (sim.launch.py
+   RECORD_TOPICS) for the tracking part. Several matches in one bag: `bag2frames --match N`.
+
 `$RUN_DIR` ends up with everything from that one run in one place
 (`sim.log`, `strategy.log`, `match.json`) - check the logs first for any
 `WARN`/`ERROR` before digging into the replay. The replay viewer is the

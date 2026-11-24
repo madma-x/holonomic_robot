@@ -14,11 +14,17 @@ strategy_node:
     go_home_margin_s: 5.0     # safety margin added to the straight-line ETA home
     # Opponent avoidance only applies to the final, direct-controlled pick/
     # drop approach - the coarse Nav2-driven legs already get reactive
-    # avoidance from Nav2's own local costmap (fed live by /scan), so
-    # duplicating it here would be redundant. Graduated: slows down inside
-    # avoid_slow_dist, hard stops at avoid_stop_dist.
-    avoid_slow_dist_m: 0.7
-    avoid_stop_dist_m: 0.35
+    # avoidance from Nav2's costmaps (fed by our tracker via /opponent_marker).
+    # Graduated on the GAP between our hull (grown by carried boxes) and the
+    # opponent disk, shrunk by closing speed * latency: slows inside
+    # avoid_slow_gap, hard stops at avoid_stop_gap. Only while we move toward it.
+    avoid_slow_gap_m: 0.30
+    avoid_stop_gap_m: 0.08
+    avoid_latency_s: 0.15        # lidar 10 Hz + strategy tick 20 Hz + CAN
+    avoid_track_hold_s: 0.3      # opponent seen this recently still counts (lidar slower than our tick)
+    opponent_radius_m: 0.27      # same as nav2 opponent_radius_m (a loaded robot)
+    # Direct moves (dock, back-out) go to Nav2's controller via FollowPath:
+    follow_controller_id: FollowPath
     pos_tol_m: 0.02
     yaw_tol_rad: 0.05
     drop_pos_tol_m: 0.02     # final docking: inside World's dock tolerance (sim.yaml tool.dock_tol_m 0.03)
@@ -75,7 +81,10 @@ strategy_node:
     backout_handover_m: 0.03       # this close to the back-out's end: decide the next target while still moving
     backout_vertical_m: 0.15   # back-out after a vertical (circle-zone) drop (backout_dist_m is for the rest)
     backout_loaded_m: 0.14     # back-out after any drop that leaves boxes on the robot: out of the global loaded circle (0.22)
-    backout_pick_m: 0.08       # back-out after a pick: edge stacks leave the robot 0.22 m from the border, on the loaded circle
+    direct_dock_pairs: {'3': '1', '4': '2'}   # Y3 right after Y1, Y4 right after Y2: no back-out / approach point, dock straight over (Max)
+    repick_backout_m: 0.06     # step back before turning to re-pick a pile just dropped (door): the turn would knock it over (Max)
+    tower_obstacle_pad_m: 0.04 # standing tower boxes this much bigger per side in the costmaps (paths keep off them); 0.05 leaves the Y5 entrance 3 mm over the 0.20 loaded radius, 0.06 closes it
+    backout_pick_m: 0.0        # no back-out after a pick (Max): straight to the next goal; a centre left in a blocked cell steps out via evacuate (Observation.evac)
     backout_pick_border_m: 0.25   # ...only for stacks whose centre is this close to the border (P1-P4, P7-P10; not P5 / P6)
 
     # Fixed pick order (Max): try strictly in this order, skipping only a
@@ -138,7 +147,7 @@ strategy_node:
     pick_block_p: 0.85            # a stack is only refused when P(opponent took it) >= this
     plan_hysteresis: 2.0          # points of head start for keeping the previous plan
     castle_risk_w: 6.0            # stacks next to the forbidden opponent castle (P9, P10): +3 pts if picked early,
-    opponent_beacon: true         # the opponent's position is known at all times (external beacon; ROS: /opponent/odom)
+    opponent_beacon: true         # headless only: the opponent's position is known at all times (ROS: opponent_node use_beacon)
     contact_risk_w: 6.0           # points lost for picking where the opponent is/will be (per stack; 0 = off)
     contact_risk_r_m: 0.9
     steal_prior_t_s: 25.0         # from this time an enemy drop-zone pile not looked at lately is assumed to hold boxes
@@ -244,7 +253,11 @@ strategy_node:
       - {zone: Y2, then_immediately: Y4}
       - {zone: YC1, requires_dropped: [Y1, Y3], requires_picked: [P1]}
       - {zone: YC4, requires_dropped: [Y2, Y4], requires_picked: [P2]}
-      - {zone: YC2, requires_picked: [P1]}      # never YC2 before P1 is picked
+      # Towers swept from an end (Max): P1 load YC1 -> YC2 -> YC3 (right, centre, left box),
+      # P2 load YC4 -> YC3 -> YC2 (left, centre, right) - never back over a standing box
+      - {zone: YC2, requires_any_dropped: [YC1, YC3]}   # next to a built tower: swept from an end, no gap (Max: YC1 then YC3 before YC2 was seen)
+      - {zone: YC2, requires_dropped: [Y3]}     # Y3 first: its drop right next to a standing YC2 box risks hitting it (Max)
+      - {zone: YC3, requires_any_dropped: [YC2, YC4]}
       - {zone: Y5, last: true, only_face_loaded: true}
       # Pick order (Max): a centre stack before the two edge stacks it crowds - a loaded robot
       # squeezing past a full P5/P6 to reach P3/P7 or P4/P8 pushes into it.
@@ -280,3 +293,4 @@ strategy_node:
                                   # path planning (bare robot is 0.31 m across its corners; Max: Nav2 tried Y2-Y4)
     inflation_radius_carry_m: 0.35   # was 0.40 with the bare footprint; > the loaded circle (0.22) so the cost still slopes
     # Dock poses: field_2027.yaml `docks:` (the old dock_poses.json is gone)
+

@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
-"""ROS2 wrapper around StrategyCore.
+"""ROS2 wrapper around StrategyCore (or PlannerBrain).
 
-Drives table_sim (and, once it exposes a matching /face_tool, the real
-robot) through only /cmd_vel, /odom (via TF, see below), /scan,
-/camera/detections, /face_tool and /game/time_remaining,/game/match_active -
-no sim-only topics (/sim/score, /opponent/odom, /sim/pick_target_us) are
-touched, so this node is portable.
+Portable: reads only /opponent/estimate (opponent_node), /camera/detections,
+the map pose (TF), /game/time_remaining, /game/match_active, and drives
+/face_tool - no sim-only topics (/sim/score, /opponent/odom), so the same
+node runs on the robot.
 
-Navigation is split, matching StrategyCore's own split (see core.py's
-docstring): coarse legs (Command.goal_pose set) are handed to Nav2 via
-NavigateToPose - this is what actually makes /global_costmap, /local_costmap
-and /plan show up in RViz, and gets real obstacle-aware planning/avoidance
-instead of this package's own simple GridPlanner driving blind. The final,
-precise approach (goal_pose=None, Command.vx/vy/wz set) is driven directly -
-Nav2's own goal tolerance is too loose for the exact alignment picking/
-dropping needs.
+It never drives the wheels itself: every move goes to Nav2's controller
+(PurePursuitController, with its opponent safety filter - docs/safety_layer.md):
+- coarse legs (Command.goal_pose) -> NavigateToPose (planner + BT),
+- direct moves: final dock, back-out, evacuation, verify turn
+  (Command.direct_pose) -> FollowPath with a straight path (Nav2's single,
+  precise goal checker). Handover: FollowPath first (a preemption, the controller
+  keeps its speed), NavigateToPose cancelled on the first feedback.
+/cmd_vel is only published as a zero command while no Nav2 goal is active.
 
 Also publishes /strategy/belief_objects - the same oriented-box MarkerArray
 format sim_node.py's /custom_objects uses (custom_objects_layer's costmap
@@ -48,12 +47,11 @@ import yaml
 import rclpy
 from builtin_interfaces.msg import Time as TimeMsg
 from geometry_msgs.msg import Point, Point32, Polygon, PoseStamped, Twist
-from nav_msgs.msg import OccupancyGrid, Odometry
-from nav2_msgs.action import NavigateToPose
+from nav_msgs.msg import OccupancyGrid, Odometry, Path
+from nav2_msgs.action import FollowPath, NavigateToPose
 from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-from sensor_msgs.msg import LaserScan
 from std_msgs.msg import Bool, ColorRGBA, Float32, Int32, String
 from tf2_ros import TransformException
 from tf2_ros.buffer import Buffer
@@ -206,8 +204,6 @@ class StrategyNode(Node):
         self.time_left = self.field.match_duration
         self.active = False
         self._got_time = False
-        self._last_scan = None
-        self._scan_yaw_offset = None    # resolved lazily from TF, see _tick
         self._last_cam = None
         self._result = None
         self._action_in_flight = False
@@ -221,17 +217,14 @@ class StrategyNode(Node):
         self._debug_log_len = 0   # how much of brain.debug.log has been forwarded to the ROS logger
 
         self.pub_cmd = self.create_publisher(Twist, '/cmd_vel', 10)
-        self.create_subscription(LaserScan, '/scan', self._on_scan, 10)
+        # The opponent comes from opponent_node (the single source, also used by
+        # the controller's safety filter) - this node no longer reads /scan.
+        self._opp_est_msg = None
+        self.create_subscription(Odometry, '/opponent/estimate', self._on_opp_est, 10)
         self.create_subscription(CameraDetections, '/camera/detections', self._on_cam, 10)
         self.create_subscription(Float32, '/game/time_remaining', self._on_time, 10)
         self.create_subscription(Bool, '/game/match_active', self._on_active, 10)
         self.create_subscription(Int32, '/sim/reset_event', self._on_reset, 10)
-        # Opponent seen from everywhere (strategy.yaml opponent_beacon, Max): the real robot gets it
-        # from an external beacon; in the sim that is /opponent/odom. Off -> lidar only.
-        self._opp_xy = None
-        if strategy_params.get('opponent_beacon'):
-            self.create_subscription(Odometry, '/opponent/odom', self._on_opp_odom, 10)
-            self.get_logger().info('strategy_node: opponent beacon on (/opponent/odom)')
 
         self.tool = ActionClient(self, FaceTool, '/face_tool')
 
@@ -240,6 +233,20 @@ class StrategyNode(Node):
         self._nav_target = None         # (x, y, th) currently asked of Nav2
         self._nav_handle = None
         self._nav_sending = False       # guards against overlapping send_goal_async calls
+        self._nav_sent_t = 0.0
+        # Direct moves (final dock, back-out, evacuation, verify turn) go to the
+        # SAME controller as the coarse legs through FollowPath (a straight path,
+        # no planner; Nav2's single, precise goal checker), so the safety filter covers both.
+        # Handover coarse -> dock: send FollowPath first (it preempts the BT's
+        # goal, setPlan keeps the speed), cancel NavigateToPose only once our
+        # goal is the active one (first feedback) - cancelling first would make
+        # controller_server publish zero velocity and drop our pending goal.
+        self.follow = ActionClient(self, FollowPath, '/follow_path')
+        self._follow_controller = str(strategy_params.get('follow_controller_id', 'FollowPath'))
+        self._follow_target = None      # (x, y, th) of the active / last FollowPath goal
+        self._follow_handle = None
+        self._follow_sending = False
+        self._follow_sent_t = 0.0
 
         # ------------------------------------------------- belief costmap
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
@@ -281,13 +288,25 @@ class StrategyNode(Node):
         self._step_fut = None
         self._step_inputs = None
         self._last_step_ns = None
+        self._reset_req = False
+        self._reset_settle_s = 0.5
+        self._reset_settle_until = 0.0
         self._last_cmd_direct = False
         self.create_timer(self.dt, self._tick)
         self.get_logger().info(f'strategy_node ready: team={self.team}')
 
     # ------------------------------------------------------------ inbound
-    def _on_scan(self, msg):
-        self._last_scan = msg
+    def _on_opp_est(self, msg):
+        self._opp_est_msg = msg
+
+    def _opp_estimate(self):
+        """(x, y, vx, vy, sigma, age_s) from the latest /opponent/estimate, or None."""
+        m = self._opp_est_msg
+        if m is None:
+            return None
+        age = (self.get_clock().now() - rclpy.time.Time.from_msg(m.header.stamp)).nanoseconds * 1e-9
+        p, v = m.pose.pose.position, m.twist.twist.linear
+        return (p.x, p.y, v.x, v.y, math.sqrt(max(0.0, m.pose.covariance[0])), max(0.0, age))
 
     def _on_cam(self, msg):
         self._last_cam = dict(zip(msg.names, msg.counts))
@@ -300,11 +319,18 @@ class StrategyNode(Node):
         self.active = bool(msg.data)
 
     def _on_reset(self, msg):
+        # Only flag it: the tick resets once no brain step is running (a step started before the
+        # reset would otherwise finish on the cleared brain with old-match inputs and be applied -
+        # Max: a reset gave a different opening plan).
+        self._reset_req = True
+
+    def _do_reset(self):
         # /sim/reset doesn't restart this node - without this, StrategyCore's
         # belief (what we think we've dropped, tracked opponent position,
         # current target, ...) just carries over stale from the previous
         # match, which is how "drop zone on our side doesn't reset" happens.
         self._cancel_nav()
+        self._cancel_follow()
         self.brain.reset()
         self._action_in_flight = False
         self._result = None
@@ -314,6 +340,12 @@ class StrategyNode(Node):
         self._pending_flip_face = None
         self._objects_key = None
         self._footprint_key = None
+        # inputs cached from the old match: wait for fresh ones (match clock, camera, opponent)
+        self._last_cam = None
+        self._opp_est_msg = None
+        self._got_time = False
+        self._last_step_ns = None
+        self._reset_settle_until = self.get_clock().now().nanoseconds * 1e-9 + self._reset_settle_s
         self.get_logger().info('strategy_node: reset (brain state cleared)')
 
     def _update_pose(self):
@@ -324,18 +356,6 @@ class StrategyNode(Node):
         t = tf.transform.translation
         self.pose = (t.x, t.y, _yaw(tf.transform.rotation))
         return True
-
-    def _get_scan_yaw_offset(self, scan_frame):
-        """base_frame -> scan_frame yaw (static, so resolved once and
-        cached) - see the long comment at the _tick call site."""
-        if self._scan_yaw_offset is not None:
-            return self._scan_yaw_offset
-        try:
-            tf = self.tf_buffer.lookup_transform(self.base_frame, scan_frame, rclpy.time.Time())
-        except TransformException:
-            return 0.0
-        self._scan_yaw_offset = _yaw(tf.transform.rotation)
-        return self._scan_yaw_offset
 
     # -------------------------------------------------------------- action
     def _send_action(self, face, mode, count=0):
@@ -404,6 +424,7 @@ class StrategyNode(Node):
         self._nav_handle = None
         if prev is not None:
             prev.cancel_goal_async()
+        self._nav_sent_t = self._now_s()
         self.nav.send_goal_async(goal).add_done_callback(self._on_nav_response)
 
     def _on_nav_response(self, fut):
@@ -428,6 +449,78 @@ class StrategyNode(Node):
         if self._nav_handle is not None:
             self._nav_handle.cancel_goal_async()
         self._nav_target, self._nav_handle = None, None
+
+    # ------------------------------------------------- FollowPath (direct moves)
+    def _now_s(self):
+        return self.get_clock().now().nanoseconds * 1e-9
+
+    def _follow_needed(self, pose):
+        """Send a (new) FollowPath goal for `pose`? Yes if the target moved, or the
+        last goal ended while we are still off target (resend at most every 0.5 s)."""
+        ft = self._follow_target
+        if ft is None or self._follow_handle is None and self._follow_sending is False and (
+                self._now_s() - self._follow_sent_t > 0.5
+                and (math.hypot(pose[0] - self.pose[0], pose[1] - self.pose[1]) > 0.03
+                     or abs(_wrap(pose[2] - self.pose[2])) > 0.08)):
+            return True
+        return (math.hypot(pose[0] - ft[0], pose[1] - ft[1]) > 0.01
+                or abs(_wrap(pose[2] - ft[2])) > 0.02)
+
+    def _send_follow(self, pose):
+        if self._follow_sending or not self.follow.server_is_ready():
+            return
+        self._follow_sending = True
+        self._follow_target = pose
+        self._follow_sent_t = self._now_s()
+        x0, y0, _ = self.pose
+        d = math.hypot(pose[0] - x0, pose[1] - y0)
+        n = max(1, int(math.ceil(d / 0.05)))
+        path = Path()
+        path.header.frame_id = self.map_frame
+        path.header.stamp = self.get_clock().now().to_msg()
+        q = _quat(pose[2])
+        for i in range(n + 1):
+            ps = PoseStamped()
+            ps.header = path.header
+            ps.pose.position.x = x0 + (pose[0] - x0) * i / n
+            ps.pose.position.y = y0 + (pose[1] - y0) * i / n
+            ps.pose.orientation.z, ps.pose.orientation.w = q[2], q[3]
+            path.poses.append(ps)
+        goal = FollowPath.Goal()
+        goal.path = path
+        goal.controller_id = self._follow_controller
+        fut = self.follow.send_goal_async(goal, feedback_callback=self._on_follow_feedback)
+        fut.add_done_callback(self._on_follow_response)
+
+    def _on_follow_response(self, fut):
+        self._follow_sending = False
+        gh = fut.result()
+        if gh is None or not gh.accepted:
+            self._follow_target = None
+            return
+        self._follow_handle = gh
+        gh.get_result_async().add_done_callback(lambda f, gh=gh: self._on_follow_result(gh))
+
+    def _on_follow_feedback(self, _fb):
+        # controller_server only sends feedback for the goal it is running:
+        # ours has taken over, so the coarse leg's BT can be stopped safely now
+        if self._nav_handle is not None and self._follow_handle is not None:
+            self._cancel_nav()
+
+    def _on_follow_result(self, gh):
+        if self._follow_handle is gh:
+            self._follow_handle = None
+
+    def _cancel_follow(self):
+        if self._follow_handle is not None:
+            self._follow_handle.cancel_goal_async()
+        self._follow_target, self._follow_handle = None, None
+
+    def _publish_stop(self):
+        """Zero /cmd_vel - only while no Nav2 goal is driving (never fight the controller)."""
+        if self._nav_handle is None and self._follow_handle is None and not self._nav_sending \
+                and not self._follow_sending:
+            self.pub_cmd.publish(Twist())
 
     # ------------------------------------------------------- footprint
     def _footprint_polygon(self):
@@ -684,15 +777,13 @@ class StrategyNode(Node):
             mid += 1
         for z in occ_zones:
             zx, zy, zth = self.brain.zone_obstacle_pose(z)
-            # Circle zones only ever hold a flipped (standing) box -
-            # box_width x box_width, not lying-flat box_length x box_width.
-            lx = f.box_width if z.shape == 'circle' else f.box_length
-            arr.markers.append(self._obj_marker(mid, stamp, zx, zy, zth, lx, f.box_width))
+            lx, wy = self.brain.zone_obstacle_size(z)      # standing tower boxes padded
+            arr.markers.append(self._obj_marker(mid, stamp, zx, zy, zth, lx, wy))
             mid += 1
         castle = []
         for z in occ_zones:
             zx, zy, zth = self.brain.zone_obstacle_pose(z)
-            castle.append(rect_poly(zx, zy, f.box_width if z.shape == 'circle' else f.box_length, f.box_width, zth))
+            castle.append(rect_poly(zx, zy, *self.brain.zone_obstacle_size(z, pad=False), zth))
         for (dx_, dy_, dth) in self.brain.discard_piles:      # our discarded extras next to a wall
             arr.markers.append(self._obj_marker(mid, stamp, dx_, dy_, dth, f.box_length, f.box_width))
             mid += 1
@@ -718,22 +809,28 @@ class StrategyNode(Node):
         m.color = ColorRGBA(r=0.9, g=0.3, b=0.3, a=0.5)
         return m
 
-    def _on_opp_odom(self, msg):
-        self._opp_xy = (msg.pose.pose.position.x, msg.pose.pose.position.y)
-
     # ---------------------------------------------------------------- tick
     def _tick(self):
+        if self._reset_req:
+            if self._step_fut is not None and not self._step_fut.done():
+                return                          # let the running step end, then drop its result
+            self._step_fut = None
+            self._reset_req = False
+            self._do_reset()
+            self._publish_stop()
+            return
+        if self.get_clock().now().nanoseconds * 1e-9 < self._reset_settle_until:
+            return                              # sim world / TF / camera settling after a reset
         if not self._got_time or not self._update_pose():
             if self._step_fut is None:
-                self.pub_cmd.publish(Twist())
+                self._publish_stop()
             return
 
         fut = self._step_fut
         if fut is not None:
             if not fut.done():
-                # the brain is still thinking (replan): never block the control tick on it
-                if self._last_cmd_direct:
-                    self.pub_cmd.publish(Twist())
+                # the brain is still thinking (replan): never block the control tick on it.
+                # Nav2 keeps driving the current goal (coarse leg or dock) meanwhile.
                 return
             self._collect(fut)
 
@@ -753,13 +850,11 @@ class StrategyNode(Node):
             cmd = fut.result()
         except Exception as e:      # keep the node alive; the next step retries
             self.get_logger().error(f'brain step failed: {e!r}')
-            self.pub_cmd.publish(Twist())
+            self._publish_stop()
             return
         self._apply_cmd(self._step_inputs, cmd)
 
     def _launch_step(self):
-        scan = self._last_scan
-        self._last_scan = None
         cam = self._last_cam
         self._last_cam = None
         result = self._result
@@ -767,21 +862,7 @@ class StrategyNode(Node):
         flip_result = self._flip_result
         self._flip_result = None
 
-        if scan is not None:
-            ranges = list(scan.ranges)
-            angle_min, angle_inc = scan.angle_min, scan.angle_increment
-            # LaserScan.angle_min/max are in the scan's OWN frame - they do
-            # NOT include the sensor's mount yaw (base_scan is yawed by pi
-            # off base_footprint, see CLAUDE.md/the URDF). world.py's own
-            # raycast bakes that offset into the angles it simulates with
-            # (lidar.yaw_offset, see headless.py's identical lookup), so
-            # skipping it here silently reflected every tracked opponent
-            # position by 180 degrees through our own robot. Resolved once
-            # via TF (static transform) and cached - real robot-portable,
-            # unlike reading sim.yaml's yaw_offset directly.
-            lidar_yaw = self._get_scan_yaw_offset(scan.header.frame_id)
-        else:
-            ranges, angle_min, angle_inc, lidar_yaw = None, -math.pi, 0.0, 0.0
+        ranges, angle_min, angle_inc, lidar_yaw = None, -math.pi, 0.0, 0.0   # opponent: opponent_node
 
         # match_time derived from the authoritative /game/time_remaining
         # clock (not wall time, which wouldn't track a sim rtf != 1 and
@@ -793,7 +874,7 @@ class StrategyNode(Node):
                           angle_inc=angle_inc, lidar_yaw=lidar_yaw, cam=cam,
                           tool_busy=self._action_in_flight, result=result,
                           flip_busy=self._flip_in_flight, flip_result=flip_result,
-                          opp_xy=self._opp_xy, evac=self._evac_point())
+                          evac=self._evac_point(), opp_est=self._opp_estimate())
         # real elapsed (sim) time since the last step: a step after a long replan covers more
         # than one control period (blocked / stall timers must count it)
         now_ns = self.get_clock().now().nanoseconds
@@ -817,17 +898,28 @@ class StrategyNode(Node):
         self._publish_opponent_marker()
         self._publish_goal(cmd)
 
+        # Every motion goes through Nav2's controller (same safety filter):
+        #   goal_pose   -> NavigateToPose (planned coarse leg)
+        #   direct_pose -> FollowPath (straight path, precise goal checker)
+        #   neither     -> stop
         if cmd.goal_pose is not None:
             self._last_cmd_direct = False
             if not self._nav_matches(cmd.goal_pose):
                 self._send_nav_goal(cmd.goal_pose)
+            # The BT's own FollowPath preempts ours once Nav2 has planned; if ours
+            # is somehow still running a second later, stop it.
+            if self._follow_handle is not None and self._now_s() - self._nav_sent_t > 1.0:
+                self._cancel_follow()
+        elif cmd.direct_pose is not None:
+            self._last_cmd_direct = True
+            if self._follow_needed(cmd.direct_pose):
+                self._send_follow(cmd.direct_pose)
         else:
             self._last_cmd_direct = True
+            self._cancel_follow()
             if self._nav_target is not None:
                 self._cancel_nav()
-            tw = Twist()
-            tw.linear.x, tw.linear.y, tw.angular.z = cmd.vx, cmd.vy, cmd.wz
-            self.pub_cmd.publish(tw)
+            self._publish_stop()
 
         if cmd.action is not None and not self._action_in_flight:
             self._send_action(*cmd.action)

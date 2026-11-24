@@ -101,6 +101,7 @@ def extract(bag, field=None, dt=0.1, match=None):
     reader, types = _open(bag)
 
     score = status = scan = cmd_vel = None
+    ctrl_plan = lookahead = None
     frames, matches = [], []      # matches: the frames of every earlier match in the bag (clock rewinds)
     next_t = 0.0
     last_t = None
@@ -119,6 +120,14 @@ def extract(bag, field=None, dt=0.1, match=None):
             scan = msg
         elif topic == '/cmd_vel':
             cmd_vel = msg
+        elif topic == '/debug/controller_plan':
+            pts = [(p.pose.position.x, p.pose.position.y) for p in msg.poses]
+            step = max(1, len(pts) // 80)            # keep it light: <= ~80 points + the end
+            ctrl_plan = [(round(x, 3), round(y, 3)) for x, y in pts[::step] + pts[-1:]] if pts else []
+            continue
+        elif topic == '/debug/lookahead_point':
+            lookahead = (round(msg.point.x, 3), round(msg.point.y, 3))
+            continue
         else:
             continue
 
@@ -134,7 +143,9 @@ def extract(bag, field=None, dt=0.1, match=None):
         if t < next_t:
             continue
         next_t = t + dt
-        frames.append(_frame(t, score, status, scan, cmd_vel, name_by_label))
+        fr = _frame(t, score, status, scan, cmd_vel, name_by_label)
+        fr['ctrl_plan'], fr['lookahead'] = ctrl_plan, lookahead
+        frames.append(fr)
 
     if frames:
         matches.append(frames)
@@ -162,8 +173,10 @@ def _frame(t, score, status, scan, cmd_vel, name_by_label):
     else:
         cmd, speed = None, None
 
+    us = (score.get('robots') or {}).get('us') or {}
     fr = {
         't': round(t, 2),
+        'us_vert': [list(us.get('vertical') or [False, False, False]), us.get('slots')],
         'robots': robots,
         'stacks': _relabel(score.get('stacks'), name_by_label),
         'zones': _relabel(score.get('zones'), name_by_label),

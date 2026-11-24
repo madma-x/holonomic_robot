@@ -76,6 +76,15 @@ def _setup(context, *args, **kwargs):
              name='waypoint_follower', output='screen', parameters=[nav2_params]),
         Node(package='nav2_lifecycle_manager', executable='lifecycle_manager',
              name='lifecycle_manager_navigation', output='screen', parameters=[nav2_params]),
+
+        # The single opponent source for the controller's safety filter
+        # (/opponent/estimate) and the costmaps (/opponent_marker) - the same
+        # node the real robot runs. Settings: adaptive_strategy config/opponent.yaml.
+        Node(package='adaptive_strategy', executable='opponent_node', name='opponent_node',
+             output='screen', parameters=[
+                 os.path.join(get_package_share_directory('adaptive_strategy'),
+                              'config', 'opponent.yaml'),
+                 {'use_sim_time': True}]),
     ]
 
 

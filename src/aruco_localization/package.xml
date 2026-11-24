@@ -2,8 +2,8 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>aruco_localization</name>
-  <version>0.0.0</version>
-  <description>TODO: Package description</description>
+  <version>0.1.0</version>
+  <description>aruco_node: camera image to ArUco tag poses in the robot frame, plus an init-pose service from the fixed table tags.</description>
   <maintainer email="maxmorlion2024@gmail.com">ovoleur</maintainer>
   <license>TODO: License declaration</license>
 
@@ -11,11 +11,10 @@
 
   <depend>rclcpp</depend>
   <depend>geometry_msgs</depend>
-  <depend>std_msgs</depend>
+  <depend>sensor_msgs</depend>
   <depend>tf2</depend>
-  <depend>tf2_ros</depend>
-  <depend>nav_msgs</depend>
-  <depend>tf2_geometry_msgs</depend>
+  <depend>cv_bridge</depend>
+  <depend>libopencv-dev</depend>
   <depend>aruco_interfaces</depend>
 
   <test_depend>ament_lint_auto</test_depend>

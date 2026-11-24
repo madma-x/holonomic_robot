@@ -43,8 +43,9 @@ from geometry_msgs.msg import Point, Point32, Polygon, TransformStamped, Twist
 from nav_msgs.msg import Odometry
 from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from nav2_msgs.srv import ClearEntireCostmap
-from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
-from rclpy.executors import MultiThreadedExecutor
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import SingleThreadedExecutor
+from rclpy.task import Future
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rosgraph_msgs.msg import Clock
@@ -159,15 +160,14 @@ class TableSimNode(Node):
         self._pick_target_acting = False
         self._custom_objects_key = None
         self._next_custom_objects = 0.0
-        self._opponent_marker_key = None
-        self._next_opponent_marker = 0.0
 
         self.lock = threading.RLock()
+        # /face_tool goals awaiting a world result: (goal_handle, is_flip, Future)
+        self._pending_actions = []
         self._build_world()
 
         # ---------------------------------------------------------- comms
         cb = ReentrantCallbackGroup()
-        self.timer_cb = MutuallyExclusiveCallbackGroup()
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                              reliability=ReliabilityPolicy.RELIABLE)
         self.pub_clock = self.create_publisher(Clock, '/clock', 10)
@@ -179,23 +179,7 @@ class TableSimNode(Node):
         self.pub_markers = self.create_publisher(MarkerArray, '/sim/markers', 10)
         self.pub_table = self.create_publisher(MarkerArray, '/sim/table', latched)
         self.pub_custom_objects = self.create_publisher(MarkerArray, '/custom_objects', latched)
-        # Ground-truth opponent occupancy for Nav2's costmaps (nav2:=true,
-        # see opponent_layer in nav2_params_sim.yaml), replacing an earlier
-        # /scan-fed obstacle_layer that left a persistent trail: a single
-        # raycast hit only clears cells ALONG that one ray, so any past
-        # opponent position sitting in the current shadow (e.g. directly
-        # behind the opponent as seen from our robot, which happens a lot
-        # when the opponent is driven back and forth along roughly the same
-        # bearing via teleop) never got swept - confirmed live, a long trail
-        # of stale lethal blobs down the middle of the table. A snapshot
-        # layer (DELETEALL + re-ADD every publish, see _publish_opponent_marker)
-        # has no raycast/shadow concept at all: it only ever shows the
-        # opponent where it IS right now, nothing more. Visibility-gated the
-        # same way the real /scan would be (the mast lidar only ever sees
-        # the opponent within lidar range, see CLAUDE.md), so this stays
-        # exactly as sensor-realistic as the obstacle_layer it replaces -
-        # the opponent simply vanishes from the costmap set when out of range.
-        self.pub_opponent_marker = self.create_publisher(MarkerArray, '/opponent_marker', latched)
+        # /opponent_marker (Nav2 costmaps) comes from opponent_node, like on the robot.
         # Bare (unloaded) footprint, so Nav2's costmaps always see the REAL
         # robot hexagon instead of their own default-circle fallback
         # whenever nothing else is publishing to this topic - confirmed
@@ -265,7 +249,12 @@ class TableSimNode(Node):
         self._next_camera = 0.0
         self._next_markers = 0.0
         self._next_table = 0.0
-        self.create_timer(self.dt, self._tick, callback_group=self.timer_cb)
+        # The tick runs in its own thread on a fixed wall-clock schedule,
+        # independent of callback load; the executor (single-threaded, see
+        # main()) only serves subs/services/the /face_tool action.
+        self._stop_tick = threading.Event()
+        self._tick_thread = threading.Thread(target=self._tick_loop, name='sim_tick', daemon=True)
+        self._tick_thread.start()
         self.get_logger().info(
             f'table_sim ready: we are {self.team} ({self.our_mode}), opponent "{self.opp_behavior}", '
             f'rtf {self.rtf}. Start: ros2 service call /sim/start std_srvs/srv/Trigger'
@@ -333,8 +322,6 @@ class TableSimNode(Node):
             self._pick_target_acting = False
             self._custom_objects_key = None
             self._next_custom_objects = 0.0
-            self._opponent_marker_key = None
-            self._next_opponent_marker = 0.0
             self._reset_count += 1
             self.pub_reset_event.publish(Int32(data=self._reset_count))
         for client in self._clear_costmap_clients:
@@ -350,7 +337,12 @@ class TableSimNode(Node):
         resp.message = f'infinite_time {"on" if req.data else "off"}'
         return resp
 
-    def _execute(self, goal_handle):
+    async def _execute(self, goal_handle):
+        # Coroutine, not a blocking poll loop: the node runs on a
+        # SingleThreadedExecutor (see main()), so this must not block it.
+        # The goal is parked in _pending_actions and awaited; the tick thread
+        # (_service_actions) publishes feedback and resolves the future when
+        # the world reports a result or the goal is canceled.
         g = goal_handle.request
         result = FaceTool.Result()
         if self.us_script is not None:
@@ -368,33 +360,71 @@ class TableSimNode(Node):
             goal_handle.abort()
             result.success, result.message = False, why
             return result
-        fb = FaceTool.Feedback()
-        while rclpy.ok():
+        done = Future(executor=self.executor)
+        with self.lock:
+            self._pending_actions.append((goal_handle, is_flip, done))
+        canceled, res = await done
+        if canceled:
+            goal_handle.canceled()
+            result.success, result.count = False, int(res.count) if res else 0
+            result.message = 'canceled'
+            return result
+        result.success, result.count, result.message = bool(res.success), int(res.count), res.message
+        if res.success:
+            goal_handle.succeed()
+        else:
+            goal_handle.abort()
+        return result
+
+    def _service_actions(self):
+        """Tick-thread side of _execute: feedback, cancel, completion."""
+        with self.lock:
+            pending = list(self._pending_actions)
+        for item in pending:
+            goal_handle, is_flip, done = item
+            prog = None
             with self.lock:
                 if goal_handle.is_cancel_requested:
                     self.world.cancel_action('us', flip=is_flip)
-                    res = self.world.pop_result('us', flip=is_flip)
-                    goal_handle.canceled()
-                    result.success, result.count = False, int(res.count) if res else 0
-                    result.message = 'canceled'
-                    return result
-                res = self.world.pop_result('us', flip=is_flip)
-                prog = self.world.action_progress('us', flip=is_flip)
-            if res is not None:
-                result.success, result.count, result.message = bool(res.success), int(res.count), res.message
-                if res.success:
-                    goal_handle.succeed()
+                    outcome = (True, self.world.pop_result('us', flip=is_flip))
                 else:
-                    goal_handle.abort()
-                return result
-            if prog is not None:
+                    res = self.world.pop_result('us', flip=is_flip)
+                    outcome = (False, res) if res is not None else None
+                    if outcome is None:
+                        prog = self.world.action_progress('us', flip=is_flip)
+                if outcome is not None:
+                    self._pending_actions.remove(item)
+            if outcome is not None:
+                done.set_result(outcome)
+            elif prog is not None:
+                fb = FaceTool.Feedback()
                 fb.phase, fb.progress = prog[0], float(prog[1])
                 goal_handle.publish_feedback(fb)
-            time.sleep(0.02)
-        goal_handle.abort()
-        return result
 
     # --------------------------------------------------------------- tick
+    def _tick_loop(self):
+        """Call _tick every self.dt of wall time (fixed schedule, no drift).
+        If a tick overruns by more than a whole period, the schedule restarts
+        from now instead of bursting ticks to catch up. An exception shuts
+        the node down, like it did when _tick was an executor timer."""
+        period = self.dt
+        next_t = time.monotonic()
+        while not self._stop_tick.is_set() and rclpy.ok():
+            try:
+                self._tick()
+                self._service_actions()
+            except Exception:
+                import traceback
+                self.get_logger().fatal('sim tick failed:\n' + traceback.format_exc())
+                rclpy.try_shutdown()
+                raise
+            next_t += period
+            delay = next_t - time.monotonic()
+            if delay < -period:
+                next_t = time.monotonic()
+                delay = 0.0
+            self._stop_tick.wait(max(0.0, delay))
+
     def _tick(self):
         with self.lock:
             w = self.world
@@ -507,7 +537,6 @@ class TableSimNode(Node):
         m.range_max = float(L.get('range_max', 12.0))
         m.ranges = [float(r) for r in ranges]
         self.pub_scan.publish(m)
-        self._publish_opponent_marker(stamp, now, visible=bool(np.isfinite(ranges).any()))
 
     def _publish_footprint(self):
         # Skip once someone else (strategy_node, which republishes its own
@@ -521,47 +550,6 @@ class TableSimNode(Node):
             return
         self.pub_footprint_local.publish(self._footprint_poly)
         self.pub_footprint_global.publish(self._footprint_poly)
-
-    def _publish_opponent_marker(self, stamp, now, visible):
-        """Ground-truth opponent occupancy for Nav2 (see pub_opponent_marker
-        above): DELETEALL + a single mast-sized box at the opponent's actual
-        current pose when visible to our own simulated lidar this tick, or
-        just the DELETEALL alone when not - no stale state in between, unlike
-        a raycast layer's lingering marks. Mast-sized (sim.yaml's
-        mast_size), matching what the lidar itself can actually see (CLAUDE.md:
-        only the opponent's mast, not its full body), not the whole opponent.
-
-        Gated like _publish_custom_objects (only on actual change, else a
-        1s safety-net resync) - NOT just rate-limited. CustomObjectsLayer's
-        markersCallback sets current_=false on every message regardless of
-        content, and updateBounds only reports a touched region when
-        objects_/prev_objects_ are non-empty - while the opponent stays out
-        of range (both permanently empty), repeatedly publishing an
-        all-DELETEALL array kept re-arming current_=false with no non-empty
-        bounds ever reported to earn it back via updateCosts. Confirmed
-        live: goals failed 100% of the time with the opponent out of range,
-        worked every time with it in range (which has real bounds each
-        update) - a flat rate limit alone (still unconditionally
-        republishing empty content) did not fix it; skipping entirely on
-        no-op does.
-        """
-        opp = self.world.robots['opp']
-        key = (visible, round(opp.x, 2), round(opp.y, 2)) if visible else (False,)
-        if key == self._opponent_marker_key and now < self._next_opponent_marker:
-            return
-        self._opponent_marker_key = key
-        self._next_opponent_marker = now + 1.0
-        # obstacle size for Nav2: sim.yaml lidar.opponent_obstacle_m (Max: the bare mast let our robot
-        # brush past the opponent's body); default the mast itself
-        mast = float((self.sim_cfg.get('lidar') or {}).get('opponent_obstacle_m', opp.model.mast))
-        arr = MarkerArray()
-        clear = Marker()
-        clear.action = Marker.DELETEALL
-        arr.markers.append(clear)
-        if visible:
-            arr.markers.append(self._box('objects', 0, stamp, opp.x, opp.y, mast / 2, opp.th,
-                                         mast, mast, mast, (0.9, 0.3, 0.3), 0.8))
-        self.pub_opponent_marker.publish(arr)
 
     def _publish_camera(self):
         view = self.world.camera_view('us')
@@ -588,6 +576,7 @@ class TableSimNode(Node):
                 'team': r.team, 'x': round(r.x, 3), 'y': round(r.y, 3),
                 'th_deg': round(math.degrees(r.th), 1), 'faces': list(r.faces),
                 'vertical': list(r.vertical),
+                'slots': [list(v) for v in r.vertical_slots],
                 'door': 'built' if r.door_used else (f.label(r.door_zone) if r.door_zone else ''),
                 'action': action,
                 'contacts': r.contacts,
@@ -908,13 +897,21 @@ class TableSimNode(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = TableSimNode()
-    ex = MultiThreadedExecutor(num_threads=4)
+    # Single-threaded on purpose: rclpy's MultiThreadedExecutor busy-spins
+    # its main thread (rebuilding the wait set over ~20 entities) whenever a
+    # ready entity is still being handed to a worker - profiled at ~85% of a
+    # core under a steady /cmd_vel stream, starving the tick thread of the
+    # GIL so /clock and /odom slipped and arrived in bursts. Nothing here
+    # blocks: _execute awaits a Future the tick thread resolves.
+    ex = SingleThreadedExecutor()
     ex.add_node(node)
     try:
         ex.spin()
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
     finally:
+        node._stop_tick.set()
+        node._tick_thread.join(timeout=1.0)
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

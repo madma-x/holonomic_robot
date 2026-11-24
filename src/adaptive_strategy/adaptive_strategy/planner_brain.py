@@ -489,6 +489,13 @@ class PlannerBrain(StrategyCore):
                 # floor regrip right here: the core drops, backs out and repicks with the flip face
                 self._incumbent = acts[i + 1:]
                 return 'regrip', a[1]
+            if (a[0] == 'discard' and a[2] == self.flip_face and self.vertical[self.flip_face]
+                    and sum(1 for b in acts[:i] if b[0] == 'flip') % 2 == 1):
+                # the plan lays the leftovers flat before discarding them (the discard dock is made
+                # for a flat stack; standing ones went down as they stood and closed the castle
+                # passage, Max): un-flip first - here if allowed, else at the Y5 flip spot
+                self._incumbent = list(acts[i:])
+                return 'flip', (tuple(self.pose) if self._flip_allowed_here() else m.flip_spot)
             # A flip the plan puts BEFORE this action (e.g. `flip pick:P9@1 drop:YC3@0`) must happen
             # now, while we are still where the plan flipped (inside the castle) - skipping it and
             # flipping later outside the castle is not possible.
@@ -553,6 +560,18 @@ class PlannerBrain(StrategyCore):
         nxt_node = (None if nxt is None else 'home' if nxt[0] == 'home'
                     else m.stack_nodes[nxt[1]] if nxt[0] == 'pick'
                     else m.zone_nodes[nxt[1]] if nxt[0] == 'drop' else None)
+        d = self._tower_dir()
+        if d:
+            # Max's sweep: P2 load YC4 -> YC3 -> YC2, P1 load YC1 -> YC2 -> YC3 (with _slot_pref)
+            swept = sorted(run, key=lambda a: d * int(m.zone_label[a[1]][-1]))
+            ss = s
+            for a in swept:
+                ss = apply(m, ss, a, guard) if ss is not None else None
+            if ss is not None:
+                if swept != run:
+                    self.debug.say('tower order: ' + ' '.join(m.zone_label[a[1]] for a in run) + ' -> '
+                                   + ' '.join(m.zone_label[a[1]] for a in swept) + ' (sweep)')
+                return acts[:i0] + swept + acts[j:]
         best, best_t = None, math.inf
         for perm in permutations(run):
             ss = s
@@ -1090,6 +1109,35 @@ class PlannerBrain(StrategyCore):
         if self.scen is not None:
             self.scen = ScenarioSet(self.field, self.team, self._params)
             self.model.scen = self.scen
+
+    def _next_circle_after(self):
+        m = self.model
+        for b in self._incumbent or []:
+            if b[0] == 'drop' and m.zones[b[1]].shape == 'circle':
+                return int(m.zone_label[b[1]][-1])
+            if b[0] == 'home' or (b[0] == 'pick' and b[2] == self.flip_face):
+                return None                 # the standing load ends here
+        return None
+
+    def _next_drop_zone(self):
+        for b in self._incumbent or []:
+            if b[0] == 'flip':
+                continue
+            return self.model.zones[b[1]] if b[0] == 'drop' else None
+        return None
+
+    def _repick_next(self, zone):
+        m = self.model
+        for b in self._incumbent or []:
+            if b[0] == 'flip':
+                continue
+            if b[0] != 'pick':
+                return False
+            si = b[1]
+            zi = m.regrip.get(si, m.own_repick.get(si))
+            sz = m.stacks[si].steal_zone
+            return (zi is not None and m.zones[zi].name == zone.name) or sz in (zone.name, zone.label)
+        return False
 
     def _flip_coming(self, acts, i, a):
         """True if the plan flips the flip face after action i without touching that face first,

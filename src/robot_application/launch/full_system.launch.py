@@ -27,7 +27,7 @@ def generate_launch_description():
     urdf_file = os.path.join(description_dir, 'urdf', 'holonomic_robot.urdf')
     rviz_config = os.path.join(description_dir, 'rviz', 'robot_view.rviz')
     gui_config = os.path.join(gui_dir, 'config', 'gui_config.yaml')
-    nav2_params = os.path.join(bringup_dir, 'config', 'nav2_params_odom_only.yaml')
+    nav2_params = os.path.join(bringup_dir, 'config', 'nav2_params.yaml')
     custom_objects_init_params = os.path.join(bringup_dir, 'config', 'custom_objects_init.yaml')
     map_file = os.path.join(bringup_dir, 'maps', 'map_cdf_no_obstacle.yaml')
 
@@ -171,13 +171,6 @@ def generate_launch_description():
             ]
         ),
 
-        # Node(
-        #     package='nav2_smoother',
-        #     executable='smoother_server',
-        #     name='smoother_server',
-        #     output='screen',
-        #     parameters=[nav2_params]
-        # ),
 
         Node(
             package='nav2_planner',
@@ -214,24 +207,18 @@ def generate_launch_description():
             parameters=[nav2_params]
         ),
 
-        # Node(
-        #     package='nav2_velocity_smoother',
-        #     executable='velocity_smoother',
-        #     name='velocity_smoother',
-        #     output='screen',
-        #     parameters=[nav2_params],
-        #     remappings=[
-        #         ('cmd_vel', 'cmd_vel_nav'),
-        #         ('cmd_vel_smoothed', 'cmd_vel'),
-        #     ]
-        # ),
 
+
+        # ── Opponent: the single source for the controller's safety filter ──
+        # (/opponent/estimate) and the costmaps (/opponent_marker).
         Node(
-            package='nav2_collision_monitor',
-            executable='collision_monitor',
-            name='collision_monitor',
+            package='adaptive_strategy',
+            executable='opponent_node',
+            name='opponent_node',
             output='screen',
-            parameters=[nav2_params]
+            parameters=[os.path.join(get_package_share_directory('adaptive_strategy'),
+                                     'config', 'opponent.yaml'),
+                        {'use_sim_time': use_sim_time, 'use_beacon': False}]
         ),
 
         # Lifecycle manager for navigation
@@ -245,13 +232,10 @@ def generate_launch_description():
                 'autostart': True,
                 'node_names': [
                     'controller_server',
-                    #'smoother_server',
                     'planner_server',
                     'behavior_server',
                     'bt_navigator',
                     'waypoint_follower',
-                    #'velocity_smoother',
-                    'collision_monitor',
                 ]
             }]
         ),

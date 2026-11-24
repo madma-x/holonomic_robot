@@ -47,11 +47,15 @@ from .opponent_tracker import OpponentTracker
 class Observation:
     __slots__ = ('t', 'active', 'time_left', 'pose', 'ranges', 'angle_min',
                  'angle_inc', 'lidar_yaw', 'cam', 'tool_busy', 'result',
-                 'flip_busy', 'flip_result', 'opp_xy', 'evac')
+                 'flip_busy', 'flip_result', 'opp_xy', 'evac', 'opp_est')
 
     def __init__(self, t, active, time_left, pose, ranges, angle_min, angle_inc,
-                 lidar_yaw, cam, tool_busy, result, flip_busy=False, flip_result=None, opp_xy=None, evac=None):
+                 lidar_yaw, cam, tool_busy, result, flip_busy=False, flip_result=None, opp_xy=None, evac=None,
+                 opp_est=None):
         self.opp_xy = opp_xy      # (x, y) of the opponent from an external beacon, or None (lidar only)
+        # Opponent estimate from opponent_node (ROS): (x, y, vx, vy, sigma, age_s), or None.
+        # When set it replaces this brain's own scan clustering (ranges stay None).
+        self.opp_est = opp_est
         # (x, y): the robot centre is in a cell the global planner treats as blocked (inside a pile's /
         # the border's footprint circle while carrying) and this is the nearest free point; else None
         self.evac = evac
@@ -67,14 +71,18 @@ class Observation:
 
 
 class Command:
-    __slots__ = ('vx', 'vy', 'wz', 'cancel', 'action', 'goal_pose', 'flip_action')
+    __slots__ = ('vx', 'vy', 'wz', 'cancel', 'action', 'goal_pose', 'flip_action', 'direct_pose')
 
     def __init__(self, vx=0.0, vy=0.0, wz=0.0, cancel=False, action=None, goal_pose=None,
-                 flip_action=None):
+                 flip_action=None, direct_pose=None):
         self.vx, self.vy, self.wz = vx, vy, wz
         self.cancel, self.action = cancel, action
         self.goal_pose = goal_pose   # (x, y, th) for a Nav2-driving node, or None = use vx/vy/wz
         self.flip_action = flip_action   # (face,) to request a concurrent FLIP, or None
+        # Target of a direct (non-planned) move this tick: (x, y, th). The ROS
+        # node drives it with Nav2's FollowPath (same controller and safety
+        # filter as the coarse legs); headless uses vx/vy/wz. Set by step().
+        self.direct_pose = direct_pose
 
 
 class Debug:
@@ -161,10 +169,18 @@ class StrategyCore:
         # pick/drop approach (_goto's plan=False case) - the coarse legs
         # (Command.goal_pose set) are driven by Nav2, whose own local
         # costmap already reacts to the opponent live via /scan, so
-        # duplicating that here would be redundant. Graduated: slow down
-        # starting at avoid_slow_dist, hard stop at avoid_stop_dist.
-        self.avoid_slow_dist = float(p.get('avoid_slow_dist_m', 0.7))
-        self.avoid_stop_dist = float(p.get('avoid_stop_dist_m', 0.35))
+        # duplicating that here would be redundant. Graduated on the GAP
+        # between the two outlines (our hull grown by carried boxes, the
+        # opponent as a disk), not centre distance: the old 0.35 m centre stop
+        # sat inside the ~0.43 m contact distance, so it only fired after
+        # contact. The gap is shrunk by closing_speed * latency (lidar 10 Hz +
+        # tick 20 Hz + CAN ~ 0.15 s) so a fast approach starts braking earlier.
+        self.avoid_slow_gap = float(p.get('avoid_slow_gap_m', 0.30))
+        self.avoid_stop_gap = float(p.get('avoid_stop_gap_m', 0.08))
+        self.avoid_latency = float(p.get('avoid_latency_s', 0.15))
+        # an opponent seen this recently still counts (the lidar is slower than our tick)
+        self.avoid_track_hold = float(p.get('avoid_track_hold_s', 0.3))
+        self.opponent_radius = float(p.get('opponent_radius_m', 0.27))
         # Separate from the two above: those slow/stop us reactively while
         # *driving*. This instead keeps us from ever *committing* to a
         # coarse-leg goal (Command.goal_pose, Nav2-driven) that sits inside
@@ -218,6 +234,12 @@ class StrategyCore:
         # made it coast 2-3 cm past the dock (Y2 refused)
         self.release_v = float(p.get('release_v_mps', 0.05))
         self.backout_dist = float(p.get('backout_dist_m', 0.06))
+        self.tower_pad = float(p.get('tower_obstacle_pad_m', 0.05))
+        self.repick_backout = float(p.get('repick_backout_m', 0.06))
+        # Rect drop -> rect drop next door, nothing in between (Max: Y1 -> Y3, Y2 -> Y4): no back-out,
+        # no approach point, dock straight over. {target zone number: previous zone number}
+        self.direct_dock_pairs = {str(k): str(v) for k, v in (p.get('direct_dock_pairs') or {'3': '1', '4': '2'}).items()}
+        self.direct_dock_max_m = float(p.get('direct_dock_max_m', 0.45))
         self.backout_handover = float(p.get('backout_handover_m', 0.03))   # this close to the back-out end: go on
         # after a vertical (circle-zone) drop the remaining standing boxes span 3 box widths across
         # the face: step further back before turning, so they don't sweep the tower just placed
@@ -253,6 +275,7 @@ class StrategyCore:
         # apparent reason").
         self.backout_timeout = float(p.get('backout_timeout_s', 2.0))
         self.planner = GridPlanner(field.length, field.width, res=0.04)
+        self._direct_target = None   # (x, y, th) of this tick's direct move, see Command.direct_pose
         self.pose = (0.0, 0.0, 0.0)
 
         # Circle (V) zones only take flipped boxes, and world.py only lets
@@ -355,12 +378,78 @@ class StrategyCore:
                 return s
         return None
 
+    def _in_dock_corridor(self, sp, heading, lat_tol=0.03, yaw_tol=math.radians(10.0)):
+        """Robot on the approach line between the approach point and the dock (sideways within
+        lat_tol, heading within yaw_tol): the approach leg would only drive back out."""
+        x, y, th = self.pose
+        dx, dy = sp.x - sp.pre_x, sp.y - sp.pre_y
+        L = math.hypot(dx, dy)
+        if L < 1e-6 or abs(_wrap(th - heading)) > yaw_tol:
+            return False
+        ux, uy = dx / L, dy / L
+        rx, ry = x - sp.pre_x, y - sp.pre_y
+        along, lat = rx * ux + ry * uy, -rx * uy + ry * ux
+        return -0.02 <= along <= L + 0.01 and abs(lat) <= lat_tol
+
+    def _direct_pair(self, prev, nxt):
+        """Is rect zone `nxt` docked straight from rect zone `prev` (direct_dock_pairs)?"""
+        return (prev is not None and nxt is not None and prev.shape == 'rect' and nxt.shape == 'rect'
+                and self.direct_dock_pairs.get(nxt.label[-1]) == prev.label[-1])
+
+    def _next_drop_zone(self):
+        """The zone of the plan's next drop, if that is the next action. (PlannerBrain)"""
+        return None
+
+    def _direct_dock_now(self):
+        """Starting a drop paired with the drop just made, robot still at that dock: dock straight."""
+        ld = self._last_drop
+        if self.target_kind != 'drop' or ld is None or not self._direct_pair(ld[0], self.target_obj):
+            return False
+        return math.hypot(self.pose[0] - ld[1], self.pose[1] - ld[2]) <= self.direct_dock_max_m
+
+    def _repick_next(self, zone):
+        """Does the plan re-pick the pile just dropped in `zone` next? (PlannerBrain)"""
+        return False
+
+    def _tower_dir(self):
+        """Tower sweep of the standing load (Max): +1 = up (YC1 -> YC2 -> YC3, right box first),
+        -1 = down (YC4 -> YC3 -> YC2, left box first). Fixed at the load's first tower drop
+        (_sweep_from); before that, the expected start from the load's stack (P1 -> YC1, P2 -> YC4)."""
+        if self._sweep_dir is not None:
+            return self._sweep_dir
+        return {'P1': 1, 'P2': -1}.get(self._flip_src, 0)
+
+    def _next_circle_after(self):
+        """Label number of the plan's next tower drop after the current one, or None. (PlannerBrain)"""
+        return None
+
+    def _sweep_from(self, zone):
+        """The sweep a load's first tower drop at `zone` starts: towards the plan's next tower, or
+        away from the end it starts at (YC1 / YC2 up, YC3 / YC4 down) when it is the only one.
+        (Max: a P2 load started at YC1 dropped the left box and got stuck.)"""
+        c, n = int(zone.label[-1]), self._next_circle_after()
+        if n is not None and n != c:
+            return 1 if n > c else -1
+        return 1 if c <= 2 else -1
+
+    def _slot_pref(self):
+        """Slot drop order (0 left, 1 centre, 2 right) matching the sweep, so the robot never moves
+        a standing box over the tower it just built (Max): from YC4 left first, from YC1 right first.
+        Mirrored for blue (the table mirror swaps left and right)."""
+        d = self._tower_dir()
+        if d == 0:
+            return [0, 1, 2]
+        # world slot index 0..2 runs the other way round from Max's left / right (seen in RViz:
+        # slot 0 first at YC4 dropped his "right" box)
+        order = [2, 1, 0] if d < 0 else [0, 1, 2]
+        return order[::-1] if self.team == 'blue' else order
+
     def _clear_slot(self, face, label):
         """Which occupied vertical slot to drop at circle zone `label`: the lowest one whose shifted
         dock keeps the robot and everything else it carries clear of the piles we already built
         (e.g. YC1 slot 0 pushes the face's other standing boxes into the Y3 pile). Falls back to
         the lowest occupied slot."""
-        occ = [i for i, o in enumerate(self.vertical_slots[face]) if o]
+        occ = [i for i in self._slot_pref() if self.vertical_slots[face][i]]
         if len(occ) <= 1:
             return occ[0] if occ else None
         zc = self.belief.zone_counts()
@@ -523,6 +612,9 @@ class StrategyCore:
         self._spot_side = 0             # index (in field.pick_spots / drop_spots order) of the approach side _spot_for chose
         self._floor_pile = None         # (x, y, th, n): our stack put on the floor by a regrip, to repick with flip_face
         self._regrip_held = False       # the flip face holds a regripped stack not flipped yet (PlanState.regrip_flip)
+        self._flip_src = None           # label of the stack last picked onto the flip face (tower / slot order)
+        self._sweep_dir = None          # tower sweep of the current standing load, set at its first tower
+        self._last_drop = None          # (zone, x, y) of our last successful drop (direct_dock_pairs)
         self._evacuating = False        # stepping out of a blocked global-costmap cell (Observation.evac)
         self._floor_tries = 0
 
@@ -538,6 +630,17 @@ class StrategyCore:
         occ_stacks = [s for s in self.field.stacks if self.belief.believed_count(s, t) >= 0.5]
         occ_zones += self.belief.enemy_occupied_zones()
         return occ_stacks, occ_zones
+
+    def zone_obstacle_size(self, z, pad=True):
+        """(length, width) of zone z's obstacle. A standing tower box (circle zones) foots
+        box_width x box_width, padded by tower_obstacle_pad_m per side: a path that grazes a 11 cm
+        box gets clipped by the carried boxes when the controller cuts the corner (Max: hit YC2 on
+        the way to Y5)."""
+        f = self.field
+        if z.shape == 'circle':
+            w = f.box_width + (2.0 * self.tower_pad if pad else 0.0)
+            return w, w
+        return f.box_length, f.box_width
 
     def zone_obstacle_pose(self, z):
         """(x, y, th) to use for z's obstacle - our own real drop pose
@@ -563,16 +666,14 @@ class StrategyCore:
         zone_polys = []
         for z in occ_zones:
             zx, zy, zth = self.zone_obstacle_pose(z)
-            # A flipped box standing on end (circle zones only ever hold
-            # vertical boxes) foots box_width x box_width, not the
-            # lying-flat box_length x box_width footprint - same distinction
-            # world.py's held_poly/pile rendering already makes.
-            bl = self.field.box_width if z.shape == 'circle' else self.field.box_length
-            zone_polys.append(rect_poly(zx, zy, bl, self.field.box_width, zth))
+            zone_polys.append(rect_poly(zx, zy, *self.zone_obstacle_size(z), zth))
         # castle objects (piles, towers, our discards): close the gaps the robot cannot pass (Max: Nav2
         # tried to path between Y2 and Y4)
-        castle = zone_polys + [rect_poly(dx_, dy_, self.field.box_length, self.field.box_width, dth)
-                               for (dx_, dy_, dth) in self.discard_piles]
+        # (gaps measured between the real boxes, not the padded towers: padding there closed passages)
+        castle = [rect_poly(*self.zone_obstacle_pose(z)[:2], *self.zone_obstacle_size(z, pad=False),
+                            self.zone_obstacle_pose(z)[2]) for z in occ_zones]
+        castle += [rect_poly(dx_, dy_, self.field.box_length, self.field.box_width, dth)
+                   for (dx_, dy_, dth) in self.discard_piles]
         zone_polys = zone_polys + [rect_poly(cx, cy, ln, wd, th)
                                    for (cx, cy, th, ln, wd) in gap_fillers(castle, self.gap_block)]
         polys = [s.poly for s in occ_stacks] + zone_polys
@@ -862,7 +963,45 @@ class StrategyCore:
         return Command()
 
     # ------------------------------------------------------------- driving
+    def _own_radius(self):
+        """Our reach from the centre: the bare hexagon's corners, or a carried
+        stack's outer corner (same rectangle as strategy_node's footprint)."""
+        r = self.r_out
+        bw, bl = self.field.box_width, self.field.box_length
+        for f, n in enumerate(self.faces):
+            if n:
+                along = 3 * bw if self.vertical[f] else bl
+                r = max(r, math.hypot(self.r_in + bw, along / 2))
+        return r
+
+    def _avoid_scale(self, x, y, vx_w, vy_w, v):
+        """Speed factor (0..1) for the direct-controlled final approach.
+        Only brakes while we move toward the opponent (stopping can't dodge a
+        robot driving into us). Closing speed counts the opponent's own
+        approach too, and the gap is shrunk by the reaction latency."""
+        opp = self.tracker.opp
+        if not opp.recent(self.avoid_track_hold):
+            return 1.0
+        dx, dy = opp.x - x, opp.y - y
+        od = math.hypot(dx, dy)
+        if od < 1e-6:
+            return 0.0
+        ux, uy = dx / od, dy / od
+        our_toward = vx_w * ux + vy_w * uy
+        if our_toward <= 0.3 * v:
+            return 1.0
+        opp_toward = max(0.0, -(opp.vx * ux + opp.vy * uy))
+        gap = od - self._own_radius() - self.opponent_radius
+        gap -= (our_toward + opp_toward) * self.avoid_latency
+        if gap >= self.avoid_slow_gap:
+            return 1.0
+        if gap <= self.avoid_stop_gap:
+            return 0.0
+        return (gap - self.avoid_stop_gap) / (self.avoid_slow_gap - self.avoid_stop_gap)
+
     def _goto(self, tx, ty, tth, dt, plan=True, pos_tol=None, yaw_tol=None):
+        if not plan:
+            self._direct_target = (tx, ty, tth)
         x, y, th = self.pose
         d = math.hypot(tx - x, ty - y)
         eth = _wrap(tth - th)
@@ -930,21 +1069,13 @@ class StrategyCore:
         heading_err = _wrap(target_heading - th)
 
         # Opponent avoidance: only on the direct-controlled final approach
-        # (plan=False) - the coarse legs go through Nav2, whose own local
-        # costmap already reacts to the opponent live via /scan. Graduated:
-        # full speed outside avoid_slow_dist, linearly slower down to a hard
-        # stop at avoid_stop_dist, and only when actually closing on it
-        # (crossing paths the other way isn't a collision risk).
+        # (plan=False) - the coarse legs go through Nav2, whose costmaps get
+        # the opponent from our own tracker (/opponent_marker). Graduated on
+        # the outline gap, see _avoid_scale.
         if not plan:
-            opp = self.tracker.opp
-            if opp.visible:
-                od = math.hypot(opp.x - x, opp.y - y)
-                closing = (vx_w * (opp.x - x) + vy_w * (opp.y - y)) > 0.3 * v * max(od, 1e-6)
-                if closing and od < self.avoid_slow_dist:
-                    scale = 0.0 if od <= self.avoid_stop_dist else (
-                        (od - self.avoid_stop_dist) / (self.avoid_slow_dist - self.avoid_stop_dist))
-                    vx_w *= scale
-                    vy_w *= scale
+            scale = self._avoid_scale(x, y, vx_w, vy_w, v)
+            vx_w *= scale
+            vy_w *= scale
 
         ax, ay = vx_w - self.v[0], vy_w - self.v[1]
         a = math.hypot(ax, ay)
@@ -984,6 +1115,7 @@ class StrategyCore:
 
     # ---------------------------------------------------------------- step
     def step(self, obs, dt):
+        self._direct_target = None
         cmd = self._step_inner(obs, dt)
         ev = getattr(obs, 'evac', None)
         if cmd.goal_pose is not None and ev is not None:
@@ -998,6 +1130,8 @@ class StrategyCore:
         else:
             self._evacuating = False
         cmd.flip_action = self._decide_flip(obs)
+        if cmd.goal_pose is None and self._direct_target is not None:
+            cmd.direct_pose = self._direct_target
         return cmd
 
     def _extra_drop_zone(self, final_zone):
@@ -1181,6 +1315,9 @@ class StrategyCore:
         ff, n = self.flip_face, self.faces[self.flip_face]
         if n <= 0 or not self._flip_allowed_here():
             return None
+        if self.target_kind == 'flipgo':
+            # at the flip pose the plan sent us to: flip whichever way it asked (also an un-flip)
+            return (ff,) if self.vertical[ff] != self._flipgo_want else None
         if not self.vertical[ff]:
             return (ff,) if self._wants_vertical() else None
         if self._wants_horizontal():
@@ -1244,6 +1381,8 @@ class StrategyCore:
                         self.picked_log.append(self.target_obj.name)
                     self.faces[face] += count
                     self._last_kind, self._last_face = 'pick', face
+                    if face == self.flip_face:
+                        self._flip_src = self.target_obj.label
                     # only at the edge stacks (P1-P4, P7-P10): the robot ends up next to the border there.
                     # P5 / P6 sit mid-table, a back-out is wasted time (Max)
                     o = self.target_obj
@@ -1289,6 +1428,7 @@ class StrategyCore:
                     self.dropped_log.append(self.target_obj.name)
                 if success:
                     self._last_kind, self._last_face = 'drop', face
+                    self._last_drop = (self.target_obj, self.pose[0], self.pose[1])
                     self.faces[face] -= count
                     if self.faces[face] == 0:
                         self.vertical[face] = False   # mirrors world.py's own reset
@@ -1303,6 +1443,10 @@ class StrategyCore:
                 self.debug.say(f'drop {self.target_obj.label}: {message}')
                 backout = success
                 self._target_slot = None
+            repick = backout and mode == 1 and self.target_obj is not None and self._repick_next(self.target_obj)
+            if backout and mode == 1 and self.target_obj is not None and self._direct_pair(
+                    self.target_obj, self._next_drop_zone()):
+                backout = False         # next drop docks straight over from here (Y1 -> Y3, Y2 -> Y4)
             if backout:
                 # Step straight back off the pile we just placed before
                 # planning the next goal - avoids Nav2 immediately trying to
@@ -1324,7 +1468,11 @@ class StrategyCore:
                     bd = self.backout_vertical
                 else:
                     bd = self.backout_dist
-                if mode == 1 and sum(self.faces) > 0:
+                if repick:
+                    # re-picking this pile with another face (door): a short step back so the turn
+                    # does not knock the stack over (Max), then the re-pick's own approach
+                    bd = self.repick_backout
+                elif mode == 1 and sum(self.faces) > 0:
                     # still carrying: the global costmap footprint is the loaded circle, the robot centre
                     # must leave it around the pile just dropped or Nav2 can't plan from here (Max: evacuate)
                     bd = max(bd, self.backout_loaded)
@@ -1348,6 +1496,7 @@ class StrategyCore:
                     # _update_flip_action).
                     n = self.faces[flip_face]
                     self.vertical_slots[flip_face] = [i < n for i in range(3)]
+                    self._sweep_dir = None          # a new standing load: its first tower sets the sweep
                 else:
                     self.vertical_slots[flip_face] = [False, False, False]
             if not flip_success:
@@ -1422,6 +1571,8 @@ class StrategyCore:
                 # obj = the face whose stack goes on the floor right here (see _regrip_step)
                 self.target_kind, self.target_obj, self.spot, self.face = 'regrip', None, None, obj
             elif kind == 'drop' and obj.label in self._dock_override:
+                if obj.shape == 'circle' and self._sweep_dir is None:
+                    self._sweep_dir = self._sweep_from(obj)
                 # Max's hand-tuned dock pose from the artifact, exact x/y/yaw
                 # and the face that reproduces it - bypasses drop_spots()/
                 # _best_face entirely for this zone. For a circle zone, the
@@ -1455,7 +1606,7 @@ class StrategyCore:
                 # together) - refusing to even attempt a contested one would
                 # let an opponent camping nearby deny all our scoring for
                 # free, which is strictly worse than just contesting it (the
-                # final-approach stage's own avoid_slow_dist/avoid_stop_dist
+                # final-approach stage's own avoid_slow_gap/avoid_stop_gap
                 # already keeps that attempt collision-safe).
                 if kind == 'pick' and self._pick_goal_blocked(obj, spot):
                     # Don't hand Nav2 a coarse-leg goal sitting inside the
@@ -1637,8 +1788,13 @@ class StrategyCore:
         sp = self.spot
         heading = _wrap(sp.face_heading - self.face_angles[self.face])
         if self.stage == 'approach':
-            arrived, vx, vy, wz = self._goto(sp.pre_x, sp.pre_y, heading, dt,
-                                             pos_tol=self.nav_pos_tol, yaw_tol=self.nav_yaw_tol)
+            if self._in_dock_corridor(sp, heading) or self._direct_dock_now():
+                # already lined up between the approach point and the dock (e.g. flipped right where
+                # we re-picked, Max): dock straight in, no trip back to the approach point
+                arrived, vx, vy, wz = True, 0.0, 0.0, 0.0
+            else:
+                arrived, vx, vy, wz = self._goto(sp.pre_x, sp.pre_y, heading, dt,
+                                                 pos_tol=self.nav_pos_tol, yaw_tol=self.nav_yaw_tol)
             self.debug.path = list(self.path)
             if not arrived:
                 d_pre = math.hypot(sp.pre_x - self.pose[0], sp.pre_y - self.pose[1])
@@ -1704,6 +1860,7 @@ class StrategyCore:
             timed_out = (obs.t - self._verify_t0) > self.verify_timeout
             if not (seen or timed_out):
                 self.debug.state = 'verify'
+                self._direct_target = (x, y, _wrap(th + eth))   # hold position, face the stack
                 return Command(0.0, 0.0, max(-self.wmax, min(self.wmax, 4.0 * eth)))
             if seen and self.belief.believed_count(self.target_obj, obs.t) < 0.5:
                 self.debug.say(f'verified {self.target_obj.label} empty, skipping')

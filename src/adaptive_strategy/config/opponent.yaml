@@ -1,0 +1,13 @@
+# The single opponent source (sim and robot): /scan -> /opponent/estimate (both
+# controllers' safety filter, strategy) + /opponent_marker (costmaps).
+# See docs/safety_layer.md.
+opponent_node:
+  ros__parameters:
+    use_beacon: true             # same as strategy opponent_beacon: external beacon (sim: /opponent/odom)
+    obstacle_m: 0.31             # opponent square in the costmaps (sim.yaml lidar.opponent_obstacle_m)
+    marker_hold_s: 0.3           # keep it in the costmaps this long after the last sighting
+    # /opponent_projection (global costmap's opponent_projection_layer, non-lethal):
+    # the opponent's square swept along its velocity over this horizon.
+    projection_horizon_s: 1.0
+    projection_min_speed_m_s: 0.15   # below this: no projection
+    projection_max_length_m: 1.0

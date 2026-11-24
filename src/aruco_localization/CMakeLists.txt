@@ -8,34 +8,29 @@ endif()
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(geometry_msgs REQUIRED)
-find_package(std_msgs REQUIRED)
+find_package(sensor_msgs REQUIRED)
 find_package(tf2 REQUIRED)
-find_package(tf2_ros REQUIRED)
-find_package(tf2_geometry_msgs REQUIRED)
+find_package(cv_bridge REQUIRED)
 find_package(aruco_interfaces REQUIRED)
-find_package(nav_msgs REQUIRED)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc calib3d aruco)
 
-add_executable(localization_node src/localization_node.cpp)
-ament_target_dependencies(localization_node
+# Camera image -> ArUco tag poses (box tags) + init-pose service from the table tags.
+add_executable(aruco_node src/aruco_node.cpp)
+ament_target_dependencies(aruco_node
   rclcpp
   geometry_msgs
-  std_msgs
+  sensor_msgs
   tf2
-  tf2_ros
-  tf2_geometry_msgs
+  cv_bridge
   aruco_interfaces
-  nav_msgs
 )
+target_link_libraries(aruco_node ${OpenCV_LIBS})
 
-install(TARGETS localization_node
+install(TARGETS aruco_node
   DESTINATION lib/${PROJECT_NAME}
 )
 
-install(DIRECTORY config
-  DESTINATION share/${PROJECT_NAME}
-)
-
-install(DIRECTORY launch
+install(DIRECTORY config launch
   DESTINATION share/${PROJECT_NAME}
 )
 

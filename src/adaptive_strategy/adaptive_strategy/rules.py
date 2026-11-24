@@ -4,6 +4,7 @@ strategy.yaml `drop_rules:` entries (labels written for yellow, Y/YC; mapped
 to B/BC for blue):
   {zone: Y1, then_immediately: Y3}        # if Y1 is the FIRST drop, next must be Y3, no pick between
   {zone: YC1, requires_dropped: [Y1, Y3], requires_picked: [P1]}
+  {zone: YC2, requires_any_dropped: [YC1, YC4]}   # at least one of these first (towers swept from an end)
   {stack: P3, requires_picked: [P5]}     # never pick P3 while P5 still has boxes (it crowds P3's approach)
   {pin_to_flip_face: [P1, P2]}           # these stacks feed towers: pick them onto the flip face
   {door_only_in: [Y5]}                   # door posts (vertical boxes in a rect zone) only here:
@@ -25,6 +26,7 @@ def build_guard(model, rules):
 
     labels = {s.label: i for i, s in enumerate(model.stacks)}
     seq, req, last, alone, first_ok, door_ok, pinned = [], [], [], [], set(), set(), set()
+    any_req = []            # (zone, {zones}): at least one of them dropped first
     pick_req = []           # (stack index, {stack indices that must be gone first})
     for r in rules or []:
         if 'stack' in r:
@@ -45,12 +47,17 @@ def build_guard(model, rules):
         if 'requires_dropped' in r or 'requires_picked' in r:
             req.append((z, {zi(x) for x in r.get('requires_dropped', [])},
                         {labels[x] for x in r.get('requires_picked', [])}))
+        if 'requires_any_dropped' in r:
+            any_req.append((z, {zi(x) for x in r['requires_any_dropped']}))
         if r.get('last'):
             last.append(z)
         if r.get('only_face_loaded'):
             alone.append(z)
 
     flip_face = model.flip_face
+    # Circles that need a flip-face-pinned stack picked first: standing boxes on the flip face
+    # block that pick, so for them such a circle is not a tower option (plan_state._unflip_ok).
+    model.circle_needs_flip_pick = {z: need_p & pinned for z, _nd, need_p in req if need_p & pinned}
 
     def guard(s, a):
         kind = a[0]
@@ -85,6 +92,9 @@ def build_guard(model, rules):
                 return False
             if door_ok and s.vert[a[2]] and model.zones[z].shape == 'rect' and z not in door_ok:
                 return False
+            for zone, need in any_req:
+                if z == zone and not (need & set(d)):
+                    return False
             for zone, need_d, need_p in req:
                 # `requires_picked`: the stack is gone, whoever took it (us or the opponent)
                 gone = {i for i in need_p if i in s.picked or s.stacks[i] <= 0}

@@ -26,8 +26,9 @@ Max and Claude.
   do not change it unless asked. Exception: **`motion_controller`** (the
   `PurePursuitController` Nav2 plugin) is shared by both the sim
   (`table_sim/config/nav2_params_sim.yaml`) and the real robot
-  (`robot_application/config/nav2_params_odom_only.yaml`) - it's fine to
-  build/test/edit via the sim.
+  (`robot_application/config/nav2_params.yaml`, a copy of the sim file with
+  `use_sim_time: False` - tune in the sim file first, keep both in sync) -
+  it's fine to build/test/edit via the sim.
 - Git: work on branch **`feature/table-sim-2027`**. Commit only when Max asks.
   Don't commit `__pycache__/`, `build/`, `install/`, `log/`, `.claude/`.
 - Max validates step by step: show results (what you ran, what you saw)
@@ -87,25 +88,30 @@ stacks and piles are single objects with a box count; only robots collide).
 | `table_sim/world.py` | world model, match clock, collisions, lidar raycast, camera FOV check, score (no ROS) |
 | `table_sim/field.py` | layout loader, IDs, pick/drop robot poses (no ROS) |
 | `table_sim/opponents.py` | scripted opponents: mirror, greedy, raider, center_first, random, blocker, idle, teleop |
-| `table_sim/sim_node.py` | ROS node: `/cmd_vel` in; `/odom`, TF, `/scan`, `/camera/detections`, `/joint_states`, `/clock` out; action `/face_tool`; services `/sim/start`, `/sim/reset`, `/game/start_match`; markers `/sim/table`, `/sim/markers`; JSON state `/sim/score` |
+| `table_sim/sim_node.py` | ROS node: `/cmd_vel` in; `/sim/true_odom` (→ `odom_sim` → `/odom`), `/scan`, `/camera/detections`, `/joint_states`, `/clock` out; action `/face_tool`; services `/sim/start`, `/sim/reset`, `/game/start_match`; markers `/sim/table`, `/sim/markers`; JSON state `/sim/score`. Gives no opponent information to Nav2 (`opponent_node` does, like on the robot); `/opponent/odom` is ground truth for the optional beacon only |
 | `table_sim/sim_panel.py` | Tk match panel window (score, clock, P/Y/B counts, events, start/reset, pick/drop buttons) |
 | `table_sim/goal_driver.py` | click "2D Goal Pose" in RViz to drive our robot |
 | `table_sim/headless.py` | many matches without ROS, `--video out.mp4` |
 | `meshes/table_2027.dae/.png` | textured table floor for RViz |
-| `launch/sim.launch.py` | args: `team`, `opponent`, `our_robot` (`cmd_vel` / `scripted:<behaviour>`), `goal_driver`, `panel`, `rviz`, `rtf`, `auto_start` |
+| `launch/sim.launch.py` | args: `team`, `opponent`, `our_robot` (`cmd_vel` / `scripted:<behaviour>`), `goal_driver`, `panel`, `rviz`, `rtf`, `auto_start`, `nav2` |
+| `launch/nav2_sim.launch.py` | Nav2 with `nav2_params_sim.yaml` + `opponent_node` (included by `strategy.launch.py`, or `sim.launch.py nav2:=true`) |
 
 Keep `world.py`, `field.py`, `geometry.py`, `gridplan.py` free of ROS imports
 (they also run headless).
 
 `motion_controller::PurePursuitController` (the Nav2 controller plugin both
-sim and real use) has a terminal **docking stage**: inside `docking_distance`
-(0.3 m) of the goal it steers in a fixed approach-axis frame (along-track +
-cross-track against the line derived from the plan's last `docking_lookback_dist`,
-0.4 m) instead of chasing the pure-pursuit lookahead point, so a robot handed
-off with side velocity from a curved upstream segment gets corrected by
-`k_lateral` directly instead of overshooting the docking line. Tunable per
-params file (`docking_enabled`, `docking_distance`, `docking_lookback_dist`,
-`k_lateral`); see `pure_pursuit_controller.cpp`'s `updateApproachAxis()`.
+sim and real use) drives **every** move of our robot - coarse legs (from the
+BT) and the strategy's final dock / back-out (`FollowPath` goals). It has:
+- a terminal **docking stage**: inside `docking_distance` (0.3 m) of the goal
+  it steers along the approach line derived from the plan's last
+  `docking_lookback_dist` (0.4 m), correcting side error with `k_lateral`;
+- the **opponent safety filter** (`selectSafeVelocity`, see
+  [docs/safety_layer.md](docs/safety_layer.md)): opponent from
+  `/opponent/estimate` moved forward by its age; speed cap near it; candidate
+  velocities simulated 0.6 s ahead and rejected if our footprint gets too
+  close to the opponent's predicted position while closing in (moving away
+  always allowed). Enabled by `local_avoidance_enabled: true` in both params
+  files. No costmap cells are used for the opponent any more.
 
 Run:
 ```bash
@@ -122,19 +128,24 @@ scored match (headless no-ROS, full RViz session, or manual launch).
 
 Sensor-realistic match strategy (not the old `robot_application/task_planner`,
 which is a dead-code-riddled priority scheduler with no real opponent
-awareness). Never reads ground truth (no `/opponent/odom`, no `/sim/score`) -
-only what the real robot will eventually have: `/cmd_vel` out, `/odom`,
-`/scan`, `/camera/detections`, `/face_tool` (sim-only for now - the real
-robot has no equivalent action yet, see `robot_actuators`), `/game/time_remaining`,
-`/game/match_active`.
+awareness). `strategy_node` never reads ground truth (no `/opponent/odom`, no
+`/sim/score`) - only what the real robot will have: the map pose (TF),
+`/opponent/estimate`, `/camera/detections`, `/face_tool` (sim-only for now -
+the real robot has no equivalent action yet, see `robot_actuators`),
+`/game/time_remaining`, `/game/match_active`. It never drives the wheels:
+coarse legs are `NavigateToPose`, direct moves (dock, back-out, evacuation,
+verify turn) are `FollowPath` goals (straight path; Nav2 has one precise goal checker, 0.015 m / 0.03 rad - a second checker breaks the default BT, which sends an empty checker id) to
+the same controller. Handover: `FollowPath` first (preemption, speed kept),
+`NavigateToPose` cancelled on its first feedback.
 
 | file | role |
 |---|---|
 | `adaptive_strategy/core.py` | `StrategyCore` (the brain): `Observation`/`Command` dataclasses, pick/drop/go-home state machine, utility-based target scoring, flip/vertical-slot tracking for circle zones (own belief of `vertical_slots` per face, mirrors `world.py`'s ground truth without reading it). No ROS imports - runs under `table_sim/headless.py --brain adaptive_strategy.core:StrategyCore` for fast iteration (no Docker needed, even on the Mac host). |
 | `adaptive_strategy/belief.py` | `StackBelief`: our own occupancy belief (camera sighting > our own pick result > time-decayed prior), decay rate higher for enemy-side stacks - this is what makes "steal enemy stacks early, play safe late" fall out of one utility score instead of a hardcoded match-phase rule. Pick order is Max's fixed `pick_sequence` (not reordered by distance), with a semi-modular exception: if the due stack is in `contested_hi_group` and the opponent looks headed there, swap to a `contested_lo_group` alternative (params not yet set in `strategy.yaml` - currently a no-op until configured). Drop-zone fill order = `drop_sequence`/lowest-numbered not-yet-full zone. |
-| `adaptive_strategy/opponent_tracker.py` | `OpponentTracker`: clusters lidar hits into one position estimate with decaying confidence between sightings - only ever reacts to the opponent within lidar range, never tracks it at range. |
-| `adaptive_strategy/strategy_node.py` | ROS2 wrapper - current pose via `map -> base_footprint` TF (same pattern `goal_driver.py` uses), drives `/face_tool` via `ActionClient`. |
-| `launch/strategy.launch.py`, `config/strategy.yaml` | run alongside `sim.launch.py` (just another `/cmd_vel` publisher), tunable weights. |
+| `adaptive_strategy/opponent_tracker.py` | `OpponentTracker`: clusters lidar hits into one position estimate, smoothed velocity, `age` since the last sighting (use `recent()`, not `visible`: the lidar is slower than the tick). Headless feeds it scans; in ROS it takes `opponent_node`'s estimate (`Observation.opp_est`). |
+| `adaptive_strategy/opponent_node.py` | The single opponent source (sim and robot): `/scan` (or beacon `/opponent/odom` if `use_beacon`) → `/opponent/estimate` (Odometry, stamp = last sighting) for the controller's safety filter and the strategy, `/opponent_marker` for the costmaps. Settings `config/opponent.yaml`. |
+| `adaptive_strategy/strategy_node.py` | ROS2 wrapper - current pose via `map -> base_footprint` TF, sends `NavigateToPose` / `FollowPath` / `/face_tool`; publishes the loaded footprint and `/strategy/belief_objects` for the costmaps. |
+| `launch/strategy.launch.py`, `config/strategy.yaml` | run alongside `sim.launch.py goal_driver:=false` (includes `nav2_sim.launch.py`, so not `nav2:=true` too), tunable weights. `core.py`'s `_avoid_scale` is only the headless model of the controller's safety filter. |
 
 The flip/door mechanic (vertical boxes into circle zones) is implemented:
 `core.py` tracks which of the 3 fixed vertical slots are occupied per face
@@ -145,6 +156,18 @@ tracks the real box, not just the zone centre.
 Run: `ros2 launch table_sim sim.launch.py goal_driver:=false` then
 `ros2 launch adaptive_strategy strategy.launch.py`. Fast iteration without
 ROS: `python3 -m table_sim.headless --brain adaptive_strategy.core:StrategyCore --opponent all --runs 3`.
+
+## Real robot target architecture
+
+See the node map artifact and [docs/safety_layer.md](docs/safety_layer.md).
+Hardware: LattePanda Iota (USB only: camera, SL C1 lidar, USB–CAN adapter,
+Feetech servo controller); its RP2040 does I2C (PCA9685 servos, MCP23017
+pumps), the safety button, the start cord and the Lighthouse V2 photodiodes
+(planned `rp2040_bridge` node). `can_node` drives the 3 closed-loop steppers
+and reads the optical-flow movement tracker (`/odom`). `aruco_localization`'s
+`aruco_node` (camera → tag poses, `~/init_pose` from 2 table tags) replaces
+the old localization/tag-manager pair; stack detection from aligned tags is
+to do: [docs/aruco_stack_detection.md](docs/aruco_stack_detection.md).
 
 ## Status / next steps
 
@@ -162,7 +185,11 @@ ROS: `python3 -m table_sim.headless --brain adaptive_strategy.core:StrategyCore 
 5. ✅ `motion_controller`'s pure-pursuit controller got a terminal docking
    stage (fixed approach-axis steering near the goal) to stop sim robots
    overshooting the docking line with carried-over side velocity.
-6. Next: the search-based planner, phases 0–7 in
+6. ✅ Opponent safety layer (2026-11-17, built, not yet validated in a match):
+   `opponent_node` single source, safety filter in `PurePursuitController`
+   for coarse legs and docking, docking through `FollowPath`, real Nav2
+   params = copy of the sim's, safety filter enabled on the real robot.
+7. Next: the search-based planner, phases 0–7 in
    [docs/opponent_aware_planner.md](docs/opponent_aware_planner.md). It starts
    with Phase 0: real scoring in `world.py`, YC4 back in, fix the baseline stall
    (the Y5 inside-castle dock pose is already set). Kickoff prompt:

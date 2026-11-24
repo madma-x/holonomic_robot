@@ -182,7 +182,13 @@ void CustomObjectsLayer::drawRectangle(
       const double local_x = cos_t * dx + sin_t * dy;
       const double local_y = -sin_t * dx + cos_t * dy;
       if (std::abs(local_x) <= half_x && std::abs(local_y) <= half_y) {
-        grid.setCost(mx, my, cost);
+        // Max-combine: never lower what an earlier layer painted this cycle
+        // (a non-lethal layer such as opponent_projection_layer must not
+        // turn a static wall into a passable cell). Unknown counts as lowest.
+        const unsigned char old = grid.getCost(mx, my);
+        if (old == nav2_costmap_2d::NO_INFORMATION || old < cost) {
+          grid.setCost(mx, my, cost);
+        }
       }
     }
   }
@@ -194,11 +200,10 @@ void CustomObjectsLayer::updateCosts(
 {
   std::lock_guard<std::mutex> lk(mtx_);
 
-  // Erase only cells that we painted in the previous cycle (don't touch other layers).
-  for (const auto & [_, obj] : prev_objects_) {
-    drawRectangle(master_grid, obj.x, obj.y, obj.size_x, obj.size_y, obj.theta,
-      nav2_costmap_2d::FREE_SPACE);
-  }
+  // No erase pass: LayeredCostmap::updateMap resets the whole update window
+  // (which updateBounds stretched over prev_objects_) before calling the
+  // layers, and writing FREE_SPACE here used to wipe cells that earlier
+  // layers (static map) had just painted under an object's old position.
 
   // Paint current objects.
   for (const auto & [_, obj] : objects_) {

@@ -17,6 +17,10 @@ Actions are tuples:
                               face of over-picked boxes so the door (Y5 last, flip face only) stays possible
   ('regrip', face)            put face's horizontal stack on the floor right where the robot is,
                               back out, turn, pick it up again with the flip face (towers)
+
+Parking (Max): the corridor into the start zone only fits the robot with nothing on a non-flip
+face and no standing box: parking loaded scores no park points (the robot does not get in).
+Y5 itself is entered with only the dropping face loaded (guard rule only_face_loaded).
 """
 from dataclasses import dataclass, replace
 from typing import Optional, Tuple
@@ -490,14 +494,25 @@ def _apply(m: PlanModel, s: PlanState, action, check_home=True, check_scen=True)
             return None
         if s.regrip_flip and f == m.flip_face and not s.vert[f]:
             return None
-        # Only at the end (Max): every pick stack gone (whoever took it) and the towers next to this
-        # discard spot already built - a discard is for over-picked leftovers, not a way to score early
-        if any(c > 0 for c, st in zip(s.stacks, m.stacks) if not st.steal_zone):
+        ff = m.flip_face
+        table_full = [c for c, st in zip(s.stacks, m.stacks) if not st.steal_zone and c > 0]
+        # A flip-face leftover (< 3, laid flat) blocking the door (Max: parked with time left): the
+        # door needs a full stack picked onto the empty flip face, so it may go before the end.
+        door_free = (f == ff and 0 < s.faces[f] < m.capacity and not s.vert[f] and not s.door_used
+                     and s.door_zone < 0 and any(c >= m.capacity for c in table_full))
+        # A face 1 / 2 stack with no wall left for it (every wall but Y5 built, Y5 kept for the door):
+        # it would keep the robot out of the start zone - discard it, then build the door (Max)
+        door_free = door_free or (
+            f != ff and s.faces[f] > 0 and not s.vert[f] and not s.door_used and s.door_zone < 0
+            and all(s.zbox[i] >= z.capacity for i, z in enumerate(m.zones)
+                    if z.shape == 'rect' and not z.label.endswith('5')))
+        # Otherwise only at the end (Max): every pick stack gone (whoever took it) and the towers next
+        # to this discard spot already built - a discard is for over-picked leftovers, not a way to score
+        if table_full and not door_free:
             return None
         if any(s.zbox[c] == 0 for c in m.discard_blocks.get(zi, ())):
             return None
-        ff = m.flip_face
-        if not s.door_used and s.door_zone < 0:
+        if not s.door_used and s.door_zone < 0 and not door_free:
             # Never throw away what could still be the door (Max): a face 1 / 2 stack only once the
             # door's stack is already on the flip face (steal first, discard after: an empty enemy
             # pile then still leaves this stack for the door, via the floor regrip)...
@@ -614,6 +629,10 @@ def _unflip_ok(m, s, f):
     blocked = set()
     for d in s.discarded:
         blocked |= m.discard_blocks.get(d, set())
+    if f == m.flip_face:
+        # a circle waiting on a pinned stack still on the table: that pick needs this face empty
+        needs = getattr(m, 'circle_needs_flip_pick', {})
+        blocked |= {z for z, sis in needs.items() if any(s.stacks[i] > 0 for i in sis)}
     if any(z.shape == 'circle' and s.zbox[i] == 0 and i not in blocked for i, z in enumerate(m.zones)):
         return False                                      # a tower is still possible
     return s.door_used or s.faces[f] < m.capacity         # a full standing stack still makes the door posts
@@ -716,6 +735,11 @@ def _tower_partial(m, s, zone, f):
     return m.tower_partial_cost * missing
 
 
+def _park_ok(m, s):
+    """Can the robot get into the start zone: no box on a non-flip face, no standing box (Max)."""
+    return not any(n > 0 and (g != m.flip_face or s.vert[g]) for g, n in enumerate(s.faces))
+
+
 def _can_finish(m, s, check_home):
     return (not check_home) or s.t + m.tt(s.node, 'home') + m.home_reserve + s.slack <= m.duration
 
@@ -782,6 +806,6 @@ def points(m: PlanModel, s: PlanState, include_park=True):
     for k in s.zkind:
         if k:
             total += sc.get(_KIND_KEY[k], 0)
-    if include_park and s.parked:
+    if include_park and s.parked and _park_ok(m, s):
         total += sc.get('robot_in_end_zone', 0)
     return total
