@@ -60,15 +60,13 @@ def test_registered_ban_durations_and_escalation():
     assert b.take_ban == 3.0
     assert st.name in b._banned(12.9)
     assert st.name not in b._banned(13.1)
-    # repeated opponent-caused stuck drops of one zone: 3 -> 6 -> 12 s
+    # repeated opponent-caused stuck drops of one of our zones: never banned (Max, 2026-12-15)
     z = b.model.zones[0]
     b.target_kind, b.target_obj, b.pose = 'drop', z, (z.x, z.y, 0.0)
     set_opp(b, z.x + 0.3, z.y)
-    durs = []
     for k in range(4):
         b._stuck_drop(obs(20.0 + 20 * k))
-        durs.append(round(b._skip_until[z.name] - (20.0 + 20 * k), 1))
-    assert durs == [3.0, 6.0, 12.0, 12.0]
+        assert z.name not in b._skip_until
 
 
 def test_take_ban_lifted_when_camera_sees_it_full_and_opponent_away():
@@ -83,16 +81,27 @@ def test_take_ban_lifted_when_camera_sees_it_full_and_opponent_away():
     assert st.name not in b._banned(11.1)
 
 
-def test_stuck_drop_with_nobody_near_is_never_banned():
-    """Our own drop zones are never banned (Max, 2026-12-15): retry from another approach."""
+def test_stuck_drop_with_nobody_near_gets_a_short_ban_only():
+    """Our own drop zones (Max, 2026-12-15): nobody near -> short timed ban, never 'impossible'."""
     _, b = brain()
     z = b.model.zones[0]
     b.target_kind, b.target_obj, b.pose = 'drop', z, (1.5, 1.0, 0.0)    # far from the opponent (not visible)
     b.faces = [3, 0, 0]
     b._stuck_drop(obs(30.0))
-    assert z.name not in b._skip_until                                   # no time ban
-    assert z.name not in b._impossible_names()                           # no 'impossible' ban either
-    assert b._drop_retry_offset.get(z.name) == 1                         # next try rotates the approach
+    assert abs(b._skip_until[z.name] - (30.0 + b.drop_stuck_ban)) < 1e-6
+    assert z.name not in b._impossible_names()
+    assert b._drop_retry_offset.get(z.name) == 1
+
+
+def test_stuck_drop_with_opponent_close_is_not_banned():
+    """Opponent close: no ban (it blocks any path anyway), just retry."""
+    _, b = brain()
+    z = b.model.zones[0]
+    b.target_kind, b.target_obj, b.pose = 'drop', z, (1.5, 1.0, 0.0)
+    b._opp_close_to_us = lambda: True
+    b._stuck_drop(obs(30.0))
+    assert z.name not in b._skip_until
+    assert z.name not in b._impossible_names()
 
 
 def test_stuck_pick_with_nobody_near_is_impossible_until_signature_changes():

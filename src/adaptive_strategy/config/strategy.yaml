@@ -202,6 +202,9 @@ strategy_node:
     # once the opponent is stuck_lift_m from the target. Stuck with nobody near (our own piles / held stacks
     # in the way): no time ban, the target is 'impossible' until what we carry or the pile set changes.
     stuck_ban_s: [3.0, 6.0, 12.0]
+    # Own drop zones (Max, 2026-12-15): stuck with nobody near -> this short ban (try others, then back);
+    # stuck with the opponent close -> no ban, retry (the opponent blocks any path anyway). Picks unchanged.
+    drop_stuck_ban_s: 5.0
     stuck_opp_near_m: 0.6
     stuck_lift_m: 0.9
     side_ban_s: 3.0               # an approach side with the opponent on its pre-pose is avoided this long (P5/P6 have 2)

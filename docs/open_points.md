@@ -57,6 +57,13 @@ boxes status". To fix:
 |---|---|---|
 | G6 | Short pile in Y5 never run (final-zone code) | `core.py` SHORT_PILE branch |
 | G7 | Rules brain's tower fallback ignores the YC drop rules. Rules brain only, not needed: its own target choice is unused | `core.py` `_short_door_load` |
+| G8 | P5 approach: stuck with the opponent close in every sim match | P5 pick spots, controller safety filter |
+| G10 | Steal look and late YC2/YC3 waiver never triggered in a match | `planner_brain._maybe_look_steal`, `rules.py` |
+| G11 | Steal-look parameters only as code defaults, not in `strategy.yaml` | `planner_brain.py` `scout_steal_*` |
+| G12 | Plan potential ignores the `requires_dropped_unless_late` rule | `planner._unlockable_circles` |
+
+Sim matches of 2026-12-15 and the rule changes they led to: [face0_pick_and_load_plan.md](face0_pick_and_load_plan.md),
+"Fixes from the RViz sim matches".
 
 ## Not built or not verified yet
 

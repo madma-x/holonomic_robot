@@ -168,6 +168,7 @@ class PlannerBrain(StrategyCore):
         self.take_ban = float(p.get('take_ban_s', 3.0))             # opponent docked at / heading to the stack
         self.take_lift_d = float(p.get('take_lift_m', 0.6))         # ...lifted early: camera sees it full, opponent this far
         self.stuck_ban = [float(x) for x in p.get('stuck_ban_s', [3.0, 6.0, 12.0])]   # stuck with the opponent close: escalates per target
+        self.drop_stuck_ban = float(p.get('drop_stuck_ban_s', 5.0))   # own drop zone, stuck with nobody near: try others, then back
         self.stuck_opp_d = float(p.get('stuck_opp_near_m', 0.6))    # 'opponent close to us' when stuck
         self.stuck_lift_d = float(p.get('stuck_lift_m', 0.9))       # ...lifted early when it is this far from the target
         self.side_ban = float(p.get('side_ban_s', 3.0))             # an approach side with the opponent on it is avoided this long
@@ -923,18 +924,16 @@ class PlannerBrain(StrategyCore):
     def _stuck_drop(self, obs):
         z, t = self.target_obj, obs.t
         side, n = self._spot_side, self._n_sides('drop', z)
+        # Our own drop zones (Max, 2026-12-15): never an 'impossible' ban (it killed every rule chain built on
+        # the zone, Y1 -> Y3 -> YC1). Opponent close: no ban either - it blocks every path anyway, a ban only
+        # sends us elsewhere through the same opponent; replan and retry. Nobody near (our own costmap /
+        # piles): a short timed ban so the plan does something else, then comes back to it.
+        self._drop_retry_offset[z.name] = self._drop_retry_offset.get(z.name, 0) + 1
         if self._opp_close_to_us():
-            k = self._ban_n.get(z.name, 0)
-            self._ban_n[z.name] = k + 1
-            dur = self.stuck_ban[min(k, len(self.stuck_ban) - 1)]
-            self.debug.say(f'{z.label}: stuck with the opponent close, banned {dur:.0f} s')
-            self._register_ban(z.name, dur, 'stuck_opp', t, (z.x, z.y))
-            self._drop_retry_offset[z.name] = self._drop_retry_offset.get(z.name, 0) + 1
+            self.debug.say(f'{z.label}: stuck with the opponent close, retrying (no ban)')
         else:
-            # no 'impossible' ban on our own drop zones (Max, 2026-12-15): banning one kills every rule
-            # chain built on it (Y1 -> Y3 -> YC1 ...) for little gain - retry from another approach instead
-            self._drop_retry_offset[z.name] = self._drop_retry_offset.get(z.name, 0) + 1
-            self.debug.say(f'{z.label}: stuck, nobody near: retrying (no ban on our drop zones)')
+            self.debug.say(f'{z.label}: stuck, nobody near: banned {self.drop_stuck_ban:.0f} s, then back to it')
+            self._register_ban(z.name, self.drop_stuck_ban, 'stuck_self', t, (z.x, z.y))
 
     def _stuck_other(self, obs):
         if self.target_kind == 'look':

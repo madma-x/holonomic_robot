@@ -251,8 +251,10 @@ face 0 (parameter `holding_face`).
     can still be met in the time left (see "Tower potential" below).
 - Parameters in `strategy.yaml`: `free_box_detour_m` 0.4, `free_box_min_count` 2,
   `free_box_single_detour_m` 0.15 and `free_box_max_m` 2.5 (`short_pile_late_s` removed).
-- Not run in a headless or RViz match (owner's decision: code review against the rules only).
-  `adaptive_strategy` tests: 35 pass, and 3 `test_plan_state` tests fail, as they did before this work.
+- `adaptive_strategy` tests: 42 pass, 4 fail as before this work (`test_random_walks`, `test_rules_guard`,
+  `test_regrip_model`, and `test_parked_at_home_replans_and_switches_away` on some runs).
+- RViz sim matches (yellow vs `mirror`), 2026-12-15, one per fix round: 38, 47, 44, 65, then **83 vs 42**
+  (4 walls, YC1 -> YC2 -> YC3 towers, a stolen S_B5 pile used for the door in Y5, parked).
 
 **Gaps against the rules.**
 
@@ -292,6 +294,41 @@ face 0 (parameter `holding_face`).
    `rules.build_guard` (`model.zone_reqs`, `model.zone_any_reqs`). Test:
    `test_potential_counts_only_unlockable_circles`. One difference from the guard: the guard accepts a stack
    emptied by the opponent as "gone", the potential does not count that tower.
+
+### Fixes from the RViz sim matches (2026-12-15)
+
+Rules from Max, found by watching the matches. Default brain (`PlannerBrain`) unless stated.
+
+- **Tower start by stack.** A load picked from P1 starts its towers at YC1 and runs YC1 -> YC2 -> YC3; a
+  load from P2 starts at YC4 and runs YC4 -> YC3 -> YC2 (mirrored for blue). Rule
+  `{tower_start: {P1: YC1, P2: YC4}}` in `strategy.yaml`; `PlanState` carries `tsrc` (the load's stack) and
+  `tlast` (its last tower). Seen: a P1 load started at YC4.
+- **Box order at a tower.** The flip reset the sweep, so the robot fell back to the source stack's order and
+  dropped the YC1-start box at YC4; the standing boxes then blocked the back-out. The sweep now follows the
+  zone actually used (from YC4 left box first, from YC1 right box first). Every tower drop logs
+  `tower drop <zone>: slot N ..., sweep ...`; `_clear_slot` logs when its fallback overrides the sweep.
+- **YC2 and YC3 after Y1 and Y3.** Rule `requires_dropped_unless_late: [Y1, Y3]` (`wall_time_s` 12): waived
+  only when the missing walls no longer fit in the time left. Seen: YC3/YC2 standing first, then the robot
+  could not reach Y1 for the rest of the match. A `{zone: YC2, closes: Y3}` rule (YC2 without Y3, then Y3
+  closed) was tried the same day and replaced by this one; `closes:` stays available in `rules.py`.
+- **Door zone kept free for any short face-0 load,** flat or standing, while the door is possible. Seen: one
+  standing leftover box went flat into Y5 with 30 s left.
+- **No "impossible" ban on our own drop zones.** It killed every rule chain built on the zone
+  (Y1 -> Y3 -> YC1). A stuck drop with nobody near (our costmap / piles) gets a short timed ban
+  (`drop_stuck_ban_s` 5 s): the plan does something else, then comes back to it. A stuck drop with the
+  opponent close gets no ban at all (the opponent blocks any path anyway): replan and retry. A stuck pick
+  still bans the stack while the load and piles stay the same.
+- **Steal ban is a real game rule** (no picking from the opponent's zones while any P1-P10 holds boxes):
+  kept. New: when stealing is blocked only by stacks not seen recently, the robot goes to look at them
+  (`_maybe_look_steal`, reusing the door scouting), also from home. Parameters (code defaults, not in
+  `strategy.yaml`): `scout_steal_on` true, `scout_steal_from_s` 20, `scout_steal_gain` 12,
+  `scout_steal_min_time_s` 25. Not yet triggered in a match.
+
+**Still open after the matches.**
+- P5 approach: stuck with the opponent close in every match.
+- YC4 was not used in the best match (the P2 load went to the Y1 wall).
+- The steal look and the late YC2/YC3 waiver have not triggered in a match yet.
+- `_unlockable_circles` does not read the `requires_dropped_unless_late` rule.
 
 **Older simplifications, still true.**
 - Free boxes are reported anywhere in the sim (no field-of-view limit).
