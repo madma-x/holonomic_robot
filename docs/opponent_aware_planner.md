@@ -5,6 +5,9 @@ what already exists in the repo. The current `adaptive_strategy` brain is
 rule-based and was built for testing. It stays as the **benchmark baseline**
 that the planner has to beat.
 
+> 2026-12-15: the rule-based brain's target choice was removed from the code. `PlannerBrain` is the
+> only brain; `StrategyCore` is now just its execution base. The baseline below is history.
+
 Legend: ✅ done · 🟡 partial / differs · ⬜ to do
 
 ---

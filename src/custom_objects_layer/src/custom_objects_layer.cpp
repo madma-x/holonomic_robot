@@ -81,7 +81,12 @@ void CustomObjectsLayer::markersCallback(const visualization_msgs::msg::MarkerAr
     objects_[object_key] = object;
   }
 
-  current_ = false;
+  // No `current_ = false` here (Max, 2026-12-15): the publisher repaints at its own rate (the opponent
+  // marker at the lidar rate), so a message landed between almost every costmap update and the
+  // controller's isCurrent() check. The controller then waited for the next update every cycle
+  // ("Control loop missed its desired rate", down to ~4 Hz) and, whenever the costmap update ran late,
+  // aborted the goal ("Costmap timed out waiting for update") - the robot stopped and the strategy
+  // banned the target as unreachable. The new objects are painted on the next update anyway.
 }
 
 void CustomObjectsLayer::updateBounds(

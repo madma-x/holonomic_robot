@@ -20,7 +20,7 @@ including the door logic, `request_action`) and
   stay free of ROS imports. The planner goes in `src/adaptive_strategy/` as
   plain Python.
 - Fast loop without Docker, on the Mac host:
-  `PYTHONPATH=src/table_sim:src/adaptive_strategy python3 -m table_sim.headless --brain adaptive_strategy.core:StrategyCore --params src/adaptive_strategy/config/strategy.yaml --opponent mirror --runs 1`
+  `PYTHONPATH=src/table_sim:src/adaptive_strategy python3 -m table_sim.headless --brain adaptive_strategy.planner_brain:PlannerBrain --params src/adaptive_strategy/config/strategy.yaml --opponent mirror --runs 1`
   Use `--opponent all --runs 3` (~150 s) for phase sign-off.
 
 ## Game rules (authoritative, from me, not yet in the code)

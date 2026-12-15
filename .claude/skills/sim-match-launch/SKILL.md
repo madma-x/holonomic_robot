@@ -16,13 +16,13 @@ against every scripted opponent in seconds, on the Mac host directly:
 
 ```bash
 PYTHONPATH=/Users/max/Documents/holonomic_robot/src/table_sim:/Users/max/Documents/holonomic_robot/src/adaptive_strategy \
-  python3 -m table_sim.headless --brain adaptive_strategy.core:StrategyCore \
+  python3 -m table_sim.headless --brain adaptive_strategy.planner_brain:PlannerBrain \
   --opponent all --runs 3
 ```
 
 (Both packages need to be on `PYTHONPATH` - `table_sim` for the `-m
 table_sim.headless` entry point itself, `adaptive_strategy` for the
-`--brain adaptive_strategy.core:StrategyCore` import. Confirmed working
+`--brain adaptive_strategy.planner_brain:PlannerBrain` import. Confirmed working
 with just `--brain scripted:mirror` and only `table_sim` on the path too,
 if you don't need the strategy module at all.)
 

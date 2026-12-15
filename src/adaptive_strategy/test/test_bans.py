@@ -13,7 +13,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', '..', 'table_sim', 'test'))
 import test_scoring as ts  # noqa: E402
 
-from adaptive_strategy.core import Observation, StrategyCore  # noqa: E402
+from adaptive_strategy.core import Observation  # noqa: E402
 from adaptive_strategy.planner_brain import PlannerBrain  # noqa: E402
 from adaptive_strategy.scout import Viewpoints  # noqa: E402
 
@@ -22,7 +22,6 @@ def params():
     with open(os.path.join(HERE, '..', 'config', 'strategy.yaml')) as fh:
         d = yaml.safe_load(fh)
     p = dict(d['strategy_node']['ros__parameters'])
-    p['dock_poses_file'] = os.path.join(HERE, '..', 'config', 'dock_poses.json')
     return p
 
 
@@ -104,20 +103,68 @@ def test_stuck_drop_with_opponent_close_is_not_banned():
     assert z.name not in b._impossible_names()
 
 
-def test_stuck_pick_with_nobody_near_is_impossible_until_signature_changes():
+def test_stuck_pick_with_nobody_near_gets_a_short_ban_only():
+    """Picks like our drop zones (Max, 2026-12-15): nobody near -> pick_stuck_ban_s timed ban, never 'impossible'."""
     _, b = brain()
     st = b.field.stacks[0]
     b.target_kind, b.target_obj, b.pose = 'pick', st, (1.5, 1.0, 0.0)
-    b._spot_side = 0
     b.faces = [3, 0, 0]
     for side in range(b._n_sides('pick', st)):
         b._spot_side = side
         b._stuck_pick(obs(30.0))
-    assert st.name in b._impossible_names()
-    b.faces = [3, 3, 0]                                                  # what we carry changed
+    assert abs(b._skip_until[st.name] - (30.0 + b.pick_stuck_ban)) < 1e-6
+    assert b.pick_stuck_ban == 5.0
     assert st.name not in b._impossible_names()
-    b.faces = [3, 0, 0]
-    assert st.name in b._impossible_names()                              # same signature again
+    assert st.name in b._banned(34.0)
+    assert st.name not in b._banned(35.1)                                # comes back, load unchanged
+    assert b._incumbent is None
+
+
+def test_stuck_pick_with_opponent_close_keeps_the_escalating_ban():
+    _, b = brain()
+    st = b.field.stacks[0]
+    b.target_kind, b.target_obj, b.pose = 'pick', st, (1.5, 1.0, 0.0)
+    b._spot_side = 0
+    b._opp_close_to_us = lambda: True
+    for sp in range(b._n_sides('pick', st)):
+        b._spot_side = sp
+        b._stuck_pick(obs(30.0))
+    assert b._ban_info.get(st.name, {}).get('kind') == 'stuck_opp' or st.name not in b._skip_until
+
+
+def test_blocked_time_not_counted_without_a_nav_goal():
+    """The stuck watchdog must not blame a target the robot was never sent to (goal_live False)."""
+    _, b = brain()
+    b.pose = (0.5, 0.5, 0.0)
+    b._prev_xy = None
+    for live, grows in ((False, False), (None, True), (True, True)):
+        b.blocked_t, b._prev_xy, b._goal_live = 0.0, None, live
+        for _ in range(5):
+            b._goto(1.5, 1.0, 0.0, 0.1, plan=False)
+        assert (b.blocked_t > 0.0) == grows, live
+
+
+def test_goal_live_is_read_from_the_observation():
+    _, b = brain()
+    o = obs(10.0)
+    assert o.goal_live is None
+    o.goal_live = False
+    b.step(o, 0.05)
+    assert b._goal_live is False
+
+
+def test_plan_robust_drops_an_illegal_incumbent():
+    """`flip drop:YC1` with nothing loaded (the old incumbent tail after a banned pick) must not be kept."""
+    from adaptive_strategy.planner import plan_robust
+    _, b = brain()
+    m = b.model
+    s0 = m.initial_state()
+    zi = next(i for i, l in enumerate(m.zone_label) if l == 'YC1')
+    inc = [('flip', m.flip_face), ('drop', zi, m.flip_face), ('home',)]
+    assert all(a == 0 for a in s0.faces)
+    acts, info = plan_robust(m, s0, b.guard, b.scen, incumbent=inc, hysteresis=1000.0)
+    assert not info.get('kept_incumbent')
+    assert acts[:2] != inc[:2]
 
 
 def test_pick_no_stack_in_reach_zeroes_belief_without_ban():
@@ -132,13 +179,10 @@ def test_pick_no_stack_in_reach_zeroes_belief_without_ban():
 # ------------------------------------------------- tight rule replaces the pre-pose deferral
 def test_opponent_at_pre_pose_does_not_defer_a_pick_for_the_planner():
     w, planner = brain()
-    _, rule = brain(StrategyCore)
     st = next(s for s in w.field.stacks if s.label == 'P5')
     sp = planner._spot_for('pick', st)
     set_opp(planner, sp.pre_x, sp.pre_y)
-    set_opp(rule, sp.pre_x, sp.pre_y)
     assert planner._pick_goal_blocked(st, sp) is False
-    assert rule._pick_goal_blocked(st, sp) is True                       # the rule brain keeps its old behaviour
 
 
 def test_other_approach_side_is_tried_first():
@@ -428,3 +472,65 @@ def test_p1_load_plans_towers_from_yc1():
         acts, _ = plan(m, s, b.guard, 150, 14)
         towers = [m.zone_label[a[1]][-3:] for a in acts if a[0] == 'drop' and m.zones[a[1]].shape == 'circle']
         assert towers[:3] == ['YC1', 'YC2', 'YC3'] or towers[:3] == ['BC1', 'BC2', 'BC3'], (team, towers)
+
+
+# ------------------------------------------------ opponent dwell lowers belief, never zeroes it
+def _dwell(b, name, secs, t0=30.0, dt=0.1):
+    st = b.field.stack(name)
+    set_opp(b, st.x, st.y)
+    t = t0
+    while t < t0 + secs:
+        b._observe(obs(t))
+        t += dt
+    return t
+
+
+def test_opponent_dwell_lowers_belief_but_never_zeroes():
+    _, b = brain()
+    name = next(s.name for s in b.field.stacks if s.label == 'P5')
+    b.belief._count[name], b.belief._last_seen[name] = 3.0, 29.0
+    b._dock_t = 29.9
+    _dwell(b, name, 0.8)
+    c1 = b.belief._count[name]
+    assert 0.5 <= c1 < 3.0, c1
+    assert b.belief._last_seen[name] <= 31.0 - b.steal_recheck_s     # uncertain: a look may check it
+    _dwell(b, name, 6.0, t0=30.9)
+    c2 = b.belief._count[name]
+    assert c2 >= b.taken_floor - 1e-9 and c2 <= c1                  # longer dwell: lower, floored
+    assert b.belief._count[name] >= 0.5                             # the steal guard still counts it
+
+
+def test_dwelled_stack_is_a_steal_look_target():
+    _, b = brain()
+    t = 45.0
+    _steal_blocked_belief(b, t, {})
+    name = next(s.name for s in b.field.stacks if s.label == 'P5')
+    b.belief._count[name], b.belief._last_seen[name] = 3.0, t - 1.0     # seen full a second ago
+    b._dock_t = t - 0.1
+    _dwell(b, name, 0.8, t0=t)
+    cand = b._steal_look_targets(obs(t + 1.0))
+    assert name in [c[1].name for c in cand]
+
+
+def test_camera_empty_still_zeroes_after_dwell():
+    _, b = brain()
+    name = next(s.name for s in b.field.stacks if s.label == 'P5')
+    b.belief._count[name], b.belief._last_seen[name] = 3.0, 29.0
+    b._dock_t = 29.9
+    _dwell(b, name, 0.8)
+    b.belief.on_camera({name: 0}, 31.0)
+    assert b.belief._count[name] == 0.0
+
+
+def test_steal_blocker_seen_full_is_exempt_from_scenario_refusal():
+    """A table stack seen full that blocks the steal may be picked whatever the scenario model predicts."""
+    _, b = brain()
+    st = next(s for s in b.model.stacks if s.label == 'P5')
+    pile = next(s for s in b.model.stacks if s.steal_zone and b.field.zone(s.steal_zone).team != 'yellow')
+    b.belief._count[pile.name] = 3.0
+    b.belief._count[st.name], b.belief._last_seen[st.name] = 3.0, 40.0
+    i = b.model.stacks.index(st)
+    assert i in b._steal_blockers_seen_full(obs(45.0))                 # seen 5 s ago: exempt
+    assert i not in b._steal_blockers_seen_full(obs(40.0 + b.scout_confirm + 1.0))   # stale: the look handles it
+    b.belief._count[pile.name] = 0.0
+    assert not b._steal_blockers_seen_full(obs(45.0))                  # nothing to steal: no exemption

@@ -55,12 +55,30 @@ boxes status". To fix:
 
 | # | Gap | Where |
 |---|---|---|
-| G6 | Short pile in Y5 never run (final-zone code) | `core.py` SHORT_PILE branch |
-| G7 | Rules brain's tower fallback ignores the YC drop rules. Rules brain only, not needed: its own target choice is unused | `core.py` `_short_door_load` |
-| G8 | P5 approach: stuck with the opponent close in every sim match | P5 pick spots, controller safety filter |
-| G10 | Steal look and late YC2/YC3 waiver never triggered in a match | `planner_brain._maybe_look_steal`, `rules.py` |
-| G11 | Steal-look parameters only as code defaults, not in `strategy.yaml` | `planner_brain.py` `scout_steal_*` |
 | G12 | Plan potential ignores the `requires_dropped_unless_late` rule | `planner._unlockable_circles` |
+| G13 | Automatic steal back-out (`steal_backout_clear_m` 0.5, computed from the castle polygon) never seen in a match: the last seeds did not steal. Test against `mirror` | `core._steal_backout_len` |
+| G14 | 1-3 robot contacts per match since the docking relax / hold-line changes; not located | sim recording + `table_sim.track_check` |
+| G15 | Race test tuning (`race_cost` 6, `race_margin_s` 1, `race_horizon_s` 8, opponent speed prior 0.6 m/s): once sent the robot home early when 4 stacks lost the race at once | `planner_brain._race_etas`, `plan_state._apply` |
+| G16 | With the P1 load in hand the planner sometimes builds the door instead of towers + a steal for the door (65 instead of 83 on seed 1888971727) | planner values |
+| G17 | Root cause of the 'no goal sent' stall (rejected NavigateToPose) only inferred; resend now added - look for 'goal not accepted' in logs | `strategy_node._on_nav_response` |
+| G18 | 'evacuate: robot centre inside a blocked cell' after most picks near the table edges | `strategy_node._evac_point`, pick back-out |
+| G19 | Back-out after Y2 stuck with the opponent in the way (twice) | `core` back-out |
+| G20 | Steal-blocker exemption (`scen_exempt`) and the 'not at our stack once at the approach point' rules never checked against a recording | `planner_brain` |
+
+Fixed on 2026-12-15 (kept for the record): G8 P5/P6 docking with the opponent on the far side (controller
+dock relax + hold line), G10/G11 steal look triggered and its params in `strategy.yaml`, G6 removed with
+the rules brain.
+
+**Sim / Nav2 notes (2026-12-15):**
+- The costmap layer marked itself 'not current' on every marker message: controller at ~4 Hz and
+  'Costmap timed out' aborts. Fixed in `custom_objects_layer.cpp` (also used on the robot).
+- Nav2 bringup can stall at 'Configuring bt_navigator' (global costmap stays inactive, robot never moves,
+  reset does not clear it). After every launch check `ros2 lifecycle get` on map_server, controller_server,
+  planner_server, behavior_server, bt_navigator.
+- The sim opponent varies per match (`opponent:=any`, `seed: -1`); replay one with `opponent_seed:=N`
+  (seed in the sim log and `/sim/score`).
+- `.wt_head/` is a git worktree of commit 22841e1 used for a comparison run; remove with
+  `git worktree remove .wt_head`.
 
 Sim matches of 2026-12-15 and the rule changes they led to: [face0_pick_and_load_plan.md](face0_pick_and_load_plan.md),
 "Fixes from the RViz sim matches".

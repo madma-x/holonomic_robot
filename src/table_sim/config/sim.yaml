@@ -101,9 +101,14 @@ physics:
 
 opponent:
   behavior: mirror           # mirror | greedy | raider | center_first | random | blocker | idle | teleop
+                             # | any (one of the first five, drawn per match from the seed)
   avoid_us: true             # false = it drives through, to stress-test our reactions
-  speed_scale: 1.0
-  seed: 0
+  speed_scale: 1.0           # fixed speed factor; IGNORED when speed_scale_range is set
+  speed_scale_range: [0.85, 1.1]   # factor drawn per match; set to null/[] to use speed_scale
+  start_delay_s: [0.0, 1.5]  # random wait [lo, hi] (or one number) before the opponent first moves; 0 = none
+  order_noise: 0.3           # P(swap) of each adjacent stack-order pair (2 passes); 0 = exact old order
+  seed: -1                   # -1 = fresh random seed at every launch and /sim/reset (logged + in /sim/score
+                             # as opp_seed); >= 0 = fixed, reproducible. Launch: opponent_seed:=N
   # Low-level emergency brake on the opponent's own commanded velocity
   # (world.py's _opponent_safety_brake), independent of behaviour/avoid_us -
   # applies even to a raw `teleop`-driven opponent, which otherwise has no

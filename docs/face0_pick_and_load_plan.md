@@ -171,7 +171,7 @@ face 0 (parameter `holding_face`).
       in the planned door zone while the door is possible (3 boxes for it on face 0 or a stack of 3, time
       left > `DOOR_MIN_TIME`, door zone free and door not used). When the door is not possible any more the
       door zone is a wall like any other. The planner chooses between tower, wall and discard by points
-      (`PlannerBrain` guard + `planner.door_possible`). The rules brain keeps `door_fallback` as it was.
+      (`PlannerBrain` guard + `planner.door_possible`). (The rules brain and `door_fallback` were removed on 2026-12-15.)
 
    What is built and what is still missing against these rules: the status section of §6 below.
 7. **Failed drop:** retry once at the same zone if the boxes are still held, then re-plan.
@@ -237,10 +237,10 @@ face 0 (parameter `holding_face`).
 ### Door fallback and free boxes status (2026-12-15): built, unit-tested, gaps open
 
 **Built.**
-- `adaptive_strategy/fallback_policy.py` holds the pure rules: `door_fallback`, `free_box_worth`,
-  `detour` and `choose_free_box`. Tests: `test/test_fallback_policy.py`, `test/test_sensor_scenarios.py`.
-- `StrategyCore` (the rules brain): `_short_door_load` applies `door_fallback`, `_discard_zone` finds a
-  discard dock and `_free_box_on_the_way` applies the free-box filter.
+- `adaptive_strategy/fallback_policy.py` holds the pure rules: `free_box_worth`,
+  `detour` and `choose_free_box`. Tests: `test/test_fallback_policy.py`. (`door_fallback` and `test_sensor_scenarios.py` removed on 2026-12-15 with the rules brain.)
+- `StrategyCore`: `_free_box_on_the_way` applies the free-box filter. (Its rules-brain methods `_short_door_load`
+  and `_discard_zone` were removed on 2026-12-15.)
 - `PlannerBrain` (the default brain on the robot):
   - The search already chooses between towers and a discard by itself.
   - The guard only refuses a short flat load of the door face in the door zone while `planner.door_possible`
@@ -282,10 +282,9 @@ face 0 (parameter `holding_face`).
    Tests: `test_fallback_policy.py`, `test_bans.py::test_loose_box_nothing_else_far_single`.
 5. **A rule nobody asked for: DONE (2026-12-15).** `short_pile_late_s` is removed from code and
    `strategy.yaml`; "door not possible" (`planner.door_possible`) replaces the fixed 20 s.
-6. **The short pile in Y5 has never run.** The SHORT_PILE branch drops in the door zone (normally Y5,
+6. **The short pile in Y5 has never run.** (The SHORT_PILE branch was removed with the rules brain on 2026-12-15.) It dropped in the door zone (normally Y5,
    built from inside the castle) through the final-zone code. That path has never been executed.
-7. **The rules brain's tower fallback ignores the YC drop rules: not fixed.** The rules brain's own target
-   choice (`_short_door_load`) is no longer used, only `PlannerBrain` decides.
+7. (Removed, 2026-12-15: the rules brain's tower fallback no longer exists.)
 8. **Tower potential counted locked circles: DONE (2026-12-15).** The plan potential (beam ranking only)
    counted every free circle. `planner._unlockable_circles` now counts a circle only if the zones it needs
    are dropped or still empty, the stacks it needs are picked by us or still on the table (a stack the opponent
@@ -334,7 +333,6 @@ Rules from Max, found by watching the matches. Default brain (`PlannerBrain`) un
 - Free boxes are reported anywhere in the sim (no field-of-view limit).
 - Transit loss only happens on a horizontal face 0.
 - A short load closes its zone for good.
-- The rules brain only picks onto empty faces.
 - A box lost in transit near a dock can stall the robot.
 
 ## 7. Decisions (Max, 2026-11-28)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ROS2 wrapper around StrategyCore (or PlannerBrain).
+"""ROS2 wrapper around PlannerBrain (the strategy brain; StrategyCore is its execution base).
 
 Portable: reads only /opponent/estimate (opponent_node), /camera/detections,
 the map pose (TF), /game/time_remaining, /game/match_active, and drives
@@ -49,6 +49,7 @@ from builtin_interfaces.msg import Time as TimeMsg
 from geometry_msgs.msg import Point, Point32, Polygon, PoseStamped, Twist
 from nav_msgs.msg import OccupancyGrid, Odometry, Path
 from nav2_msgs.action import FollowPath, NavigateToPose
+from action_msgs.msg import GoalStatus
 from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -64,7 +65,8 @@ from robot_hw_interfaces.msg import FreeBoxArray, SensorEvent, SpotStateArray
 from table_sim_interfaces.action import FaceTool
 from table_sim_interfaces.msg import CameraDetections
 
-from .core import Observation, StrategyCore, gap_fillers
+from .core import Observation, gap_fillers
+from .planner_brain import PlannerBrain
 
 GOAL_POS_TOL = 0.08    # re-send a Nav2 goal only once it actually moves this much
 GOAL_YAW_TOL = 0.15
@@ -136,15 +138,13 @@ class StrategyNode(Node):
         dp('control_rate', 20.0)
         dp('map_frame', 'map')
         dp('base_frame', 'base_footprint')
-        # StrategyCore's own tuning (drop_sequence, pick_sequence, dock pose
-        # overrides, blocked_timeout_s, ...) lives in strategy.yaml, loaded
+        # The brain's own tuning (planner weights, timeouts, tolerances, ...) lives in strategy.yaml, loaded
         # directly here (same pattern as field_file above: a path in, the
         # file's own contents read in plain Python) rather than through ROS
         # parameter declarations - this used to be silently skipped
         # (StrategyCore got {} every time), which is why editing strategy.yaml
         # never changed anything about a live (non-headless) run.
         dp('strategy_params_file', '')
-        dp('brain', 'planner')     # 'planner' (PlannerBrain, beam search) | 'rules' (StrategyCore, rule brain)
         g = lambda n: self.get_parameter(n).value  # noqa: E731
 
         self.team = g('team')
@@ -191,11 +191,7 @@ class StrategyNode(Node):
         if opp_castle is not None and len(opp_castle):
             self._keepout_castle = _polygon_strips(opp_castle.tolist())
         self._infl_want, self._infl_sent, self._infl_client, self._infl_fut = None, None, None, None
-        if g('brain') == 'rules':
-            self.brain = StrategyCore(self.field, self.team, strategy_params)
-        else:
-            from .planner_brain import PlannerBrain
-            self.brain = PlannerBrain(self.field, self.team, strategy_params)
+        self.brain = PlannerBrain(self.field, self.team, strategy_params)
         self.get_logger().info(f'strategy_node: brain = {type(self.brain).__name__}')
 
         self.tf_buffer = Buffer()
@@ -245,6 +241,7 @@ class StrategyNode(Node):
         self._nav_handle = None
         self._nav_sending = False       # guards against overlapping send_goal_async calls
         self._nav_sent_t = 0.0
+        self._nav_retry_t = 0.0         # no resend before this (a rejected / aborted goal is retried, throttled)
         # Direct moves (final dock, back-out, evacuation, verify turn) go to the
         # SAME controller as the coarse legs through FollowPath (a straight path,
         # no planner; Nav2's single, precise goal checker), so the safety filter covers both.
@@ -454,7 +451,10 @@ class StrategyNode(Node):
         return math.hypot(dx, dy) < GOAL_POS_TOL and abs(dth) < GOAL_YAW_TOL
 
     def _send_nav_goal(self, pose):
-        if self._nav_sending or not self.nav.server_is_ready():
+        now = self._now_s()
+        if self._nav_sending and now - self._nav_sent_t > 2.0:
+            self._nav_sending = False            # the response never came: do not wait for it forever
+        if self._nav_sending or now < self._nav_retry_t or not self.nav.server_is_ready():
             return
         self._nav_sending = True
         self._nav_target = pose
@@ -476,9 +476,15 @@ class StrategyNode(Node):
         gh = fut.result()
         if gh is not None and gh.accepted:
             self._nav_handle = gh
-            gh.get_result_async().add_done_callback(lambda f, gh=gh: self._on_nav_result(gh))
+            gh.get_result_async().add_done_callback(lambda f, gh=gh: self._on_nav_result(gh, f))
+        else:
+            # rejected (e.g. while the BT was still cancelling the previous goal): forget the target, or
+            # _nav_matches() stays true and nothing is ever resent (2026-12-15: P1, 2.3 s without a goal)
+            self._nav_target = None
+            self._nav_retry_t = self._now_s() + 0.3
+            self.get_logger().warn('NavigateToPose goal not accepted, resending')
 
-    def _on_nav_result(self, gh):
+    def _on_nav_result(self, gh, fut=None):
         # Nothing to do with the outcome here: StrategyCore's own arrival
         # check (self.pose vs. its target, every tick) is what actually
         # drives the FSM forward - it's true regardless of how we got
@@ -488,6 +494,15 @@ class StrategyNode(Node):
         # (an old goal's result can arrive after a newer one replaced it).
         if self._nav_handle is gh:
             self._nav_handle = None
+            try:
+                status = fut.result().status if fut is not None else None
+            except Exception:
+                status = None
+            if status == GoalStatus.STATUS_ABORTED:
+                # Nav2 gave up (no plan, recovery failed): ask again after a pause instead of leaving the
+                # robot with no goal until the stuck watchdog fires
+                self._nav_target = None
+                self._nav_retry_t = self._now_s() + 1.0
 
     def _cancel_nav(self):
         if self._nav_handle is not None:
@@ -799,7 +814,7 @@ class StrategyNode(Node):
     # ------------------------------------------------------ belief costmap
     def _publish_belief_objects(self, t):
         occ_stacks, occ_zones = self.brain.occupied(t)
-        castle_on = t >= self._keepout_from
+        castle_on = t >= self._keepout_from       # always on; a steal pick backs out of the castle (core.py)
         key = (tuple(sorted(s.name for s in occ_stacks) + sorted(z.name for z in occ_zones)),
                len(self.brain.discard_piles), castle_on)
         # CustomObjectsLayer marks itself "not current" on every message and
@@ -903,6 +918,13 @@ class StrategyNode(Node):
             return
         self._apply_cmd(self._step_inputs, cmd)
 
+    def _goal_live(self):
+        """Is a Nav2 goal of the kind the brain last asked for sent and not rejected / aborted? (the stuck
+        watchdog does not count time without one: the robot was not commanded to move)"""
+        if self._last_cmd_direct:
+            return self._follow_target is not None or self._follow_sending
+        return self._nav_target is not None or self._nav_sending
+
     def _launch_step(self):
         cam = self._last_cam
         self._last_cam = None
@@ -924,7 +946,7 @@ class StrategyNode(Node):
                           angle_inc=angle_inc, lidar_yaw=lidar_yaw, cam=cam,
                           tool_busy=self._action_in_flight, result=result,
                           flip_busy=self._flip_in_flight, flip_result=flip_result,
-                          evac=self._evac_point(), opp_est=self._opp_estimate(),
+                          evac=self._evac_point(), opp_est=self._opp_estimate(), goal_live=self._goal_live(),
                           load=self._load, spots=spots, free_boxes=free, sensor_events=events)
         # real elapsed (sim) time since the last step: a step after a long replan covers more
         # than one control period (blocked / stall timers must count it)

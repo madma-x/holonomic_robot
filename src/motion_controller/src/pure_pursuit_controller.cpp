@@ -163,6 +163,12 @@ void PurePursuitController::configure(
   node_->declare_parameter(plugin_name_ + ".docking_enabled", docking_enabled_);
   node_->declare_parameter(plugin_name_ + ".docking_distance", docking_distance_);
   node_->declare_parameter(plugin_name_ + ".docking_lookback_dist", docking_lookback_dist_);
+  node_->declare_parameter(plugin_name_ + ".dock_opp_behind_enabled", dock_opp_behind_enabled_);
+  node_->declare_parameter(plugin_name_ + ".dock_opp_behind_min_m", dock_opp_behind_min_m_);
+  node_->declare_parameter(plugin_name_ + ".dock_opp_lateral_max_m", dock_opp_lateral_max_m_);
+  node_->declare_parameter(plugin_name_ + ".dock_opp_radius_m", dock_opp_radius_m_);
+  node_->declare_parameter(plugin_name_ + ".dock_opp_min_along_m", dock_opp_min_along_m_);
+  node_->declare_parameter(plugin_name_ + ".dock_hold_line", dock_hold_line_);
   node_->declare_parameter(plugin_name_ + ".k_lateral", k_lateral_);
 
   node_->declare_parameter(plugin_name_ + ".output_rotate_deg", output_rotate_deg_);
@@ -250,6 +256,12 @@ void PurePursuitController::configure(
   node_->get_parameter(plugin_name_ + ".docking_enabled", docking_enabled_);
   node_->get_parameter(plugin_name_ + ".docking_distance", docking_distance_);
   node_->get_parameter(plugin_name_ + ".docking_lookback_dist", docking_lookback_dist_);
+  node_->get_parameter(plugin_name_ + ".dock_opp_behind_enabled", dock_opp_behind_enabled_);
+  node_->get_parameter(plugin_name_ + ".dock_opp_behind_min_m", dock_opp_behind_min_m_);
+  node_->get_parameter(plugin_name_ + ".dock_opp_lateral_max_m", dock_opp_lateral_max_m_);
+  node_->get_parameter(plugin_name_ + ".dock_opp_radius_m", dock_opp_radius_m_);
+  node_->get_parameter(plugin_name_ + ".dock_opp_min_along_m", dock_opp_min_along_m_);
+  node_->get_parameter(plugin_name_ + ".dock_hold_line", dock_hold_line_);
   node_->get_parameter(plugin_name_ + ".k_lateral", k_lateral_);
   if (k_lateral_ <= 1e-9) {
     k_lateral_ = k_xy_;
@@ -477,6 +489,10 @@ geometry_msgs::msg::TwistStamped PurePursuitController::computeVelocityCommands(
     const rclcpp::Time now = node_->now();
     const double dt = std::max((now - last_cmd_time_).seconds(), 1e-3);
     double safe_vx = 0.0, safe_vy = 0.0, safe_wz = target_wz;
+    updateDockLine(dist_to_goal);
+    updateDockRelax(
+      pose.pose.position.x, pose.pose.position.y,
+      goal_pose.pose.position.x, goal_pose.pose.position.y, dist_to_goal);
     selectSafeVelocity(
       0.0, 0.0, target_wz, pose.pose.position.x, pose.pose.position.y, yaw, dt,
       safe_vx, safe_vy, safe_wz);
@@ -599,6 +615,10 @@ geometry_msgs::msg::TwistStamped PurePursuitController::computeVelocityCommands(
   const rclcpp::Time now = node_->now();
   const double dt = std::max((now - last_cmd_time_).seconds(), 1e-3);
   double safe_vx_world = target_vx_world, safe_vy_world = target_vy_world, safe_wz = target_wz;
+  updateDockLine(dist_to_goal);
+  updateDockRelax(
+    pose.pose.position.x, pose.pose.position.y,
+    goal_pose.pose.position.x, goal_pose.pose.position.y, dist_to_goal);
   selectSafeVelocity(
     target_vx_world, target_vy_world, target_wz,
     pose.pose.position.x, pose.pose.position.y, yaw, dt,
@@ -663,6 +683,12 @@ rcl_interfaces::msg::SetParametersResult PurePursuitController::onParameterUpdat
     else if (key == "docking_enabled") {docking_enabled_ = p.as_bool();}
     else if (key == "docking_distance") {docking_distance_ = p.as_double();}
     else if (key == "docking_lookback_dist") {docking_lookback_dist_ = p.as_double();}
+    else if (key == "dock_opp_behind_enabled") {dock_opp_behind_enabled_ = p.as_bool();}
+    else if (key == "dock_opp_behind_min_m") {dock_opp_behind_min_m_ = p.as_double();}
+    else if (key == "dock_opp_lateral_max_m") {dock_opp_lateral_max_m_ = p.as_double();}
+    else if (key == "dock_opp_radius_m") {dock_opp_radius_m_ = p.as_double();}
+    else if (key == "dock_opp_min_along_m") {dock_opp_min_along_m_ = p.as_double();}
+    else if (key == "dock_hold_line") {dock_hold_line_ = p.as_bool();}
     else if (key == "k_lateral") {k_lateral_ = p.as_double();}
     else if (key == "output_rotate_deg") {output_rotate_deg_ = p.as_double();}
     else if (key == "output_invert_x") {output_invert_x_ = p.as_bool();}
@@ -828,7 +854,41 @@ void PurePursuitController::updateApproachAxis()
   double axis_y = goal.y - back_y;
   const double axis_len = std::hypot(axis_x, axis_y);
 
-  if (!found_lookback_point || axis_len < 1e-6) {
+  // Straight plan (the strategy's FollowPath dock lines: first->last chord,
+  // every pose within 5 mm of it). A planner path that happens to be straight
+  // also counts, which is harmless.
+  plan_is_straight_ = false;
+  double chord_x = 0.0, chord_y = 0.0;
+  {
+    const auto & first = global_plan_.poses.front().pose.position;
+    chord_x = goal.x - first.x;
+    chord_y = goal.y - first.y;
+    const double chord_len = std::hypot(chord_x, chord_y);
+    if (chord_len > 0.02) {
+      chord_x /= chord_len;
+      chord_y /= chord_len;
+      bool straight = true;
+      for (const auto & ps : global_plan_.poses) {
+        const double rx = ps.pose.position.x - first.x;
+        const double ry = ps.pose.position.y - first.y;
+        if (std::fabs(rx * chord_y - ry * chord_x) > 0.005) {
+          straight = false;
+          break;
+        }
+      }
+      plan_is_straight_ = straight;
+    } else {
+      chord_x = chord_y = 0.0;
+    }
+  }
+
+  if (!found_lookback_point && plan_is_straight_) {
+    // Short straight dock line (< docking_lookback_dist_): its own direction
+    // is the approach axis. (The goal yaw would be wrong for side-face docks:
+    // faces 1/2 approach 120 deg off the heading.)
+    axis_x = chord_x;
+    axis_y = chord_y;
+  } else if (!found_lookback_point || axis_len < 1e-6) {
     // Plan shorter than docking_lookback_dist_ (or degenerate) - nothing
     // reliable to measure a direction from; fall back to the goal's own
     // orientation.
@@ -947,6 +1007,76 @@ bool PurePursuitController::isPathLocallyValid(size_t closest_index) const
   }
 
   return true;
+}
+
+void PurePursuitController::updateDockLine(double dist_to_goal)
+{
+  // Hold-the-line mode: docking stage (inside docking_distance_ of the goal)
+  // on a straight plan, i.e. the strategy's FollowPath dock / back-out line
+  // (a coarse NavigateToPose leg has a planner path that is curved in general).
+  // The filter then only brakes / backs off along the line, never strafes.
+  const bool active = dock_hold_line_ && local_avoidance_enabled_ && docking_enabled_ &&
+    has_approach_axis_ && plan_is_straight_ && dist_to_goal <= docking_distance_;
+  if (active != dock_line_active_) {
+    RCLCPP_INFO(
+      logger_, "%s: dock line hold %s (dist_to_goal %.2f m)", plugin_name_.c_str(),
+      active ? "ON" : "OFF", dist_to_goal);
+  }
+  dock_line_active_ = active;
+}
+
+void PurePursuitController::updateDockRelax(
+  double x, double y, double goal_x, double goal_y, double dist_to_goal)
+{
+  // Opponent BEYOND the goal along the approach axis (we dock to a stack, it
+  // docks to the other side): then the stack is between us, it cannot be where
+  // we are going, and its conservative disk must not stop the last cm.
+  // The test uses the opponent's CURRENT position (obstacle_x_/y_ is only
+  // moved forward by its sighting age, never extrapolated over the horizon).
+  const bool was_active = dock_relax_active_;
+  dock_relax_active_ = false;
+  if (!dock_opp_behind_enabled_ || !local_avoidance_enabled_ || !docking_enabled_ ||
+    !has_approach_axis_ || dist_to_goal > docking_distance_)
+  {
+    if (was_active) {
+      RCLCPP_INFO(logger_, "%s: dock relax OFF (left docking stage)", plugin_name_.c_str());
+    }
+    return;
+  }
+  updateObstacleEstimate();
+  double ox, oy;
+  {
+    std::lock_guard<std::mutex> lk(obstacle_mutex_);
+    if (!has_obstacle_estimate_) {
+      if (was_active) {
+        RCLCPP_INFO(logger_, "%s: dock relax OFF (no opponent estimate)", plugin_name_.c_str());
+      }
+      return;
+    }
+    ox = obstacle_x_; oy = obstacle_y_;
+  }
+  const double rx = ox - goal_x, ry = oy - goal_y;
+  const double along = rx * approach_axis_x_ + ry * approach_axis_y_;
+  const double cross = ry * approach_axis_x_ - rx * approach_axis_y_;
+  dock_opp_cur_along_ = along;
+  dock_opp_cur_cross_ = cross;
+  // also ahead of us (so it is not behind the robot's own start side)
+  const double along_robot = (ox - x) * approach_axis_x_ + (oy - y) * approach_axis_y_;
+  if (along > dock_opp_behind_min_m_ && std::fabs(cross) <= dock_opp_lateral_max_m_ &&
+    along_robot > 0.0)
+  {
+    dock_relax_active_ = true;
+    dock_goal_x_ = goal_x;
+    dock_goal_y_ = goal_y;
+  }
+  if (dock_relax_active_ != was_active) {
+    RCLCPP_INFO(
+      logger_,
+      "%s: dock relax %s: opp current along=%.2f cross=%.2f m from goal (need along>%.2f, |cross|<=%.2f), "
+      "dist_to_goal=%.2f",
+      plugin_name_.c_str(), dock_relax_active_ ? "ON" : "OFF", along, cross,
+      dock_opp_behind_min_m_, dock_opp_lateral_max_m_, dist_to_goal);
+  }
 }
 
 void PurePursuitController::updateObstacleEstimate()
@@ -1275,7 +1405,8 @@ bool PurePursuitController::selectSafeVelocity(
   }
 
   double proximity_speed_scale = 1.0;
-  if (opponent_speed_limit_enabled_ && snap_has_obstacle_estimate) {
+  const bool relax = dock_relax_active_;   // set by updateDockRelax() this tick
+  if (opponent_speed_limit_enabled_ && snap_has_obstacle_estimate && !relax) {
     const double gap = d_now - opponent_radius_m_;
     const double t = clamp(gap / std::max(1e-6, opponent_speed_limit_range_m_), 0.0, 1.0);
     proximity_speed_scale = opponent_speed_limit_min_scale_ +
@@ -1296,23 +1427,10 @@ bool PurePursuitController::selectSafeVelocity(
     return out;
   };
 
-  const auto vx_opts = sample_around(desired_vx_world, max_dv, avoidance_vx_samples_);
-  const auto vy_opts = sample_around(desired_vy_world, max_dv, avoidance_vy_samples_);
-  const auto wz_opts = sample_around(desired_wz, max_dw, avoidance_wz_samples_);
-
   struct Candidate { double vx; double vy; double wz; };
   std::vector<Candidate> candidates;
-  candidates.reserve(vx_opts.size() * vy_opts.size() * wz_opts.size() + 2);
-  for (double vx : vx_opts) {
-    for (double vy : vy_opts) {
-      for (double wz : wz_opts) {
-        candidates.push_back({vx, vy, wz});
-      }
-    }
-  }
-  // Explicit max-braking candidate: the planner must always be able to
-  // choose "decelerate at the configured limit" even if that point isn't
-  // hit by the regular grid (e.g. an even sample count straddling it).
+  const bool line_mode = dock_line_active_;
+  const double ax = approach_axis_x_, ay = approach_axis_y_;   // line direction
   const double current_speed = std::hypot(last_vx_world_, last_vy_world_);
   double brake_vx = 0.0, brake_vy = 0.0;
   if (current_speed > 1e-6) {
@@ -1320,6 +1438,43 @@ bool PurePursuitController::selectSafeVelocity(
     brake_vx = last_vx_world_ * scale;
     brake_vy = last_vy_world_ * scale;
   }
+  const auto wz_opts = sample_around(desired_wz, max_dw, avoidance_wz_samples_);
+  if (line_mode) {
+    // Along the dock line only: the desired (forward + small lateral correction
+    // the docking stage computed), slower, stopped, and backwards - no
+    // sideways escape. Components are in the line frame (a = along, c = cross).
+    const double d_a = desired_vx_world * ax + desired_vy_world * ay;
+    const double d_c = -desired_vx_world * ay + desired_vy_world * ax;
+    const double l_a = last_vx_world_ * ax + last_vy_world_ * ay;
+    const double l_c = -last_vx_world_ * ay + last_vy_world_ * ax;
+    std::vector<double> a_opts = sample_around(d_a, max_dv, std::max(avoidance_vx_samples_, 5));
+    a_opts.push_back(d_a);
+    a_opts.push_back(0.0);
+    a_opts.push_back(l_a - max_dv);   // fastest back-off along the line
+    a_opts.push_back(l_a);
+    const double c_lo = l_c - max_dv, c_hi = l_c + max_dv;
+    const double c_cmd = clamp(d_c, c_lo, c_hi);   // the correction only, never an escape
+    for (double a : a_opts) {
+      a = clamp(a, l_a - max_dv, l_a + max_dv);
+      for (double wz : wz_opts) {
+        candidates.push_back({a * ax - c_cmd * ay, a * ay + c_cmd * ax, wz});
+      }
+    }
+  } else {
+    const auto vx_opts = sample_around(desired_vx_world, max_dv, avoidance_vx_samples_);
+    const auto vy_opts = sample_around(desired_vy_world, max_dv, avoidance_vy_samples_);
+    candidates.reserve(vx_opts.size() * vy_opts.size() * wz_opts.size() + 2);
+    for (double vx : vx_opts) {
+      for (double vy : vy_opts) {
+        for (double wz : wz_opts) {
+          candidates.push_back({vx, vy, wz});
+        }
+      }
+    }
+  }
+  // Explicit max-braking candidate: the planner must always be able to
+  // choose "decelerate at the configured limit" even if that point isn't
+  // hit by the regular grid (e.g. an even sample count straddling it).
   candidates.push_back({brake_vx, brake_vy, 0.0});
 
   const int steps = std::max(
@@ -1347,12 +1502,20 @@ bool PurePursuitController::selectSafeVelocity(
   //   caution    = within avoidance_caution_margin_m_ more: costs extra, so
   //                a sidestep scores better than braking on its line.
   const double escape_eps = 1e-4;
-  const double hard_clear = opponent_radius_m_ + avoidance_min_clearance_m_ +
+  const double hard_clear_normal = opponent_radius_m_ + avoidance_min_clearance_m_ +
     scaled_opponent_safety_margin;
+  // Docking with the opponent beyond the goal: candidates that do not carry
+  // us past the goal are only rejected on (nearly) real contact.
+  const double hard_clear_relaxed = dock_opp_radius_m_;
+  const double goal_proj = dock_goal_x_ * approach_axis_x_ + dock_goal_y_ * approach_axis_y_;
+  const double opp_rel_now = snap_obstacle_x * approach_axis_x_ + snap_obstacle_y * approach_axis_y_ -
+    goal_proj;
 
   for (const auto & raw : candidates) {
-    double vx = clamp(raw.vx, last_vx_world_ - max_dv, last_vx_world_ + max_dv);
-    double vy = clamp(raw.vy, last_vy_world_ - max_dv, last_vy_world_ + max_dv);
+    // Line mode candidates are already inside the reachable window in the
+    // line frame; a world-axis clamp would bend them off the line.
+    double vx = line_mode ? raw.vx : clamp(raw.vx, last_vx_world_ - max_dv, last_vx_world_ + max_dv);
+    double vy = line_mode ? raw.vy : clamp(raw.vy, last_vy_world_ - max_dv, last_vy_world_ + max_dv);
     double wz = clamp(raw.wz, last_wz_ - max_dw, last_wz_ + max_dw);
     wz = clamp(wz, -max_wz_, max_wz_);
     const double speed = std::hypot(vx, vy);
@@ -1366,18 +1529,43 @@ bool PurePursuitController::selectSafeVelocity(
     // Smallest margin left over the horizon: graded in the cost so that a
     // candidate opening more distance beats one that merely holds position.
     double min_opponent_margin = std::numeric_limits<double>::infinity();
+    // Relaxed only if no step of this candidate goes past the goal.
+    bool cand_relaxed = relax;
+    if (cand_relaxed) {
+      for (int step = 1; step <= steps; ++step) {
+        const double t = step * avoidance_simulation_dt_s_;
+        const double p = (x + vx * t) * approach_axis_x_ + (y + vy * t) * approach_axis_y_;
+        if (p > goal_proj + 0.005) {
+          cand_relaxed = false;
+          break;
+        }
+      }
+    }
+    const double hard_clear = cand_relaxed ? hard_clear_relaxed : hard_clear_normal;
+    const double caution_margin_c = cand_relaxed ? 0.0 : avoidance_caution_margin_m_;
     if (opponent_prediction_enabled_ && snap_has_obstacle_estimate) {
       for (int step = 1; step <= steps; ++step) {
         const double t = step * avoidance_simulation_dt_s_;
-        const double pred_ox = snap_obstacle_x + snap_obstacle_vx * t;
-        const double pred_oy = snap_obstacle_y + snap_obstacle_vy * t;
+        double pred_ox = snap_obstacle_x + snap_obstacle_vx * t;
+        double pred_oy = snap_obstacle_y + snap_obstacle_vy * t;
+        if (relax) {
+          // The stack is between us: the opponent cannot be extrapolated
+          // through it to our side. Keep its predicted position at least
+          // min(current distance, dock_opp_min_along_m_) beyond the goal.
+          const double rel = pred_ox * approach_axis_x_ + pred_oy * approach_axis_y_ - goal_proj;
+          const double lower = std::min(opp_rel_now, dock_opp_min_along_m_);
+          if (rel < lower) {
+            pred_ox += (lower - rel) * approach_axis_x_;
+            pred_oy += (lower - rel) * approach_axis_y_;
+          }
+        }
         const double d = distanceToPolygon(
           pred_ox, pred_oy, footprint_at(x + vx * t, y + vy * t, yaw + wz * t));
         if (d <= hard_clear && d < d_now - escape_eps) {
           collision = true;   // too close AND closing in
           break;
         }
-        if (d <= hard_clear + avoidance_caution_margin_m_) {
+        if (d <= hard_clear + caution_margin_c) {
           caution = true;
         }
         min_opponent_margin = std::min(min_opponent_margin, d - hard_clear);
@@ -1423,6 +1611,15 @@ bool PurePursuitController::selectSafeVelocity(
       logger_, *node_->get_clock(), 1000,
       "%s: no collision-free candidate in local avoidance - commanding a stop",
       plugin_name_.c_str());
+    if (dock_line_active_ || dock_relax_active_) {
+      RCLCPP_WARN_THROTTLE(
+        logger_, *node_->get_clock(), 1000,
+        "%s: DOCK no safe candidate (line=%d relax=%d): opp current along=%.2f cross=%.2f m from goal "
+        "(est %.2f,%.2f v %.2f,%.2f), d_now=%.2f, hard_clear=%.2f/relaxed %.2f",
+        plugin_name_.c_str(), dock_line_active_, dock_relax_active_, dock_opp_cur_along_,
+        dock_opp_cur_cross_, snap_obstacle_x, snap_obstacle_y, snap_obstacle_vx,
+        snap_obstacle_vy, d_now, hard_clear_normal, hard_clear_relaxed);
+    }
     return false;
   }
   return true;

@@ -12,6 +12,13 @@ our robot. Behaviours:
   blocker       never picks: patrols in front of our drop zones
   idle          stays in its start zone
   teleop        does nothing: drive it from /opponent/cmd_vel
+  any           (config only) one of the five picking behaviours, drawn per match
+
+Variation (all driven by one seeded rng, so a seed replays a match):
+  order_noise   probability that each adjacent pair of the stack order is swapped
+                (two passes); 0 = the exact deterministic order
+  start_delay_s [lo, hi] random wait (s) before the opponent first moves
+  speed_scale_range [lo, hi] speed factor drawn per match (beats speed_scale)
 """
 
 import math
@@ -22,20 +29,54 @@ from .geometry import wrap
 from .gridplan import GridPlanner
 from .world import DROP, PICK
 
+ANY_POOL = ('mirror', 'greedy', 'raider', 'center_first', 'random')
 BEHAVIORS = ('mirror', 'greedy', 'raider', 'center_first', 'random',
              'blocker', 'idle', 'teleop')
+ALL_BEHAVIORS = BEHAVIORS + ('any',)
+
+
+def new_seed():
+    """A fresh random seed (for `seed: -1`)."""
+    return random.SystemRandom().randrange(2 ** 31)
+
+
+def resolve_seed(seed):
+    seed = int(seed)
+    return new_seed() if seed < 0 else seed
+
+
+def opponent_kwargs(opp_cfg, seed):
+    """ScriptedOpponent kwargs from the sim.yaml `opponent:` section, for a
+    resolved (>= 0) seed. Speed/delay are drawn from their own rng stream so
+    they do not depend on the behaviour or the order noise."""
+    opp_cfg = opp_cfg or {}
+    rng = random.Random(seed * 7 + 12345)
+    scale = float(opp_cfg.get('speed_scale', 1.0))
+    rng_range = opp_cfg.get('speed_scale_range')
+    if rng_range:
+        scale = rng.uniform(float(rng_range[0]), float(rng_range[1]))
+    delay = 0.0
+    d = opp_cfg.get('start_delay_s')
+    if d:
+        delay = rng.uniform(float(d[0]), float(d[1])) if isinstance(d, (list, tuple)) else float(d)
+    return dict(speed_scale=scale, start_delay=delay, seed=seed,
+                order_noise=float(opp_cfg.get('order_noise', 0.0)))
 
 
 class ScriptedOpponent:
     def __init__(self, world, behavior='mirror', avoid_us=True, speed_scale=1.0,
-                 seed=0, name='opp'):
-        if behavior not in BEHAVIORS:
-            raise ValueError(f'unknown opponent behavior {behavior!r}, use one of {BEHAVIORS}')
+                 seed=0, name='opp', order_noise=0.0, start_delay=0.0):
+        if behavior != 'any' and behavior not in BEHAVIORS:
+            raise ValueError(f'unknown opponent behavior {behavior!r}, use one of {ALL_BEHAVIORS}')
+        self.rng = random.Random(seed)
+        if behavior == 'any':
+            behavior = self.rng.choice(ANY_POOL)
+        self.order_noise = order_noise
+        self.start_delay = start_delay
         self.w = world
         self.name = name
         self.behavior = behavior
         self.avoid = avoid_us
-        self.rng = random.Random(seed)
         self.r = world.robots[name]
         self.team = self.r.team
         self.enemy = 'us' if name == 'opp' else 'opp'
@@ -55,6 +96,16 @@ class ScriptedOpponent:
 
     # ------------------------------------------------------------ ordering
     def _initial_order(self):
+        order = self._base_order()
+        if self.order_noise > 0 and self.behavior != 'random':
+            order = list(order)
+            for _ in range(2):
+                for i in range(len(order) - 1):
+                    if self.rng.random() < self.order_noise:
+                        order[i], order[i + 1] = order[i + 1], order[i]
+        return order
+
+    def _base_order(self):
         f = self.w.field
         sx, sy, _ = f.start_pose(self.team)
         stacks = [s for s in f.stacks if not s.steal_zone]
@@ -202,6 +253,9 @@ class ScriptedOpponent:
         if not w.running or self.behavior == 'teleop':
             return
         r = self.r
+        if w.match_time < self.start_delay:
+            w.set_cmd(self.name, 0, 0, 0)
+            return
         res = w.pop_result(self.name)
         if res is not None and self.task:
             kind = self.task[0]

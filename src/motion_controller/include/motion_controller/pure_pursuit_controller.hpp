@@ -223,6 +223,28 @@ private:
   // 0 = derive from k_xy_ (same sentinel convention as max_v_/max_a_ above).
   double k_lateral_ {0.0};
 
+  // Docking next to an opponent that sits BEYOND what we dock to (e.g. the
+  // other side of a centre stack): its disk must not stop the last cm.
+  // Active only inside the terminal docking stage, see updateDockRelax().
+  bool dock_opp_behind_enabled_ {true};
+  double dock_opp_behind_min_m_ {0.08};      // opp this much past the goal along the axis
+  double dock_opp_lateral_max_m_ {0.30};     // and within this of the approach line
+  double dock_opp_radius_m_ {0.12};          // real opponent half-size while relaxed
+  double dock_opp_min_along_m_ {0.30};       // opp centre cannot be nearer than this to the goal along the axis (stack between)
+  bool dock_relax_active_ {false};
+  // Docking stage on a straight (strategy FollowPath) plan: the safety filter
+  // only picks velocities along the dock line (see updateDockLine()).
+  bool dock_hold_line_ {true};
+  bool plan_is_straight_ {false};
+  bool dock_line_active_ {false};
+  double dock_line_log_opp_along_ {0.0};
+  double dock_opp_cur_along_ {0.0};          // diagnostics: opp (current) along axis rel. to goal
+  double dock_opp_cur_cross_ {0.0};
+  void updateDockLine(double dist_to_goal);
+  double dock_goal_x_ {0.0};
+  double dock_goal_y_ {0.0};
+  void updateDockRelax(double x, double y, double goal_x, double goal_y, double dist_to_goal);
+
   bool has_approach_axis_ {false};
   double approach_axis_x_ {1.0};
   double approach_axis_y_ {0.0};

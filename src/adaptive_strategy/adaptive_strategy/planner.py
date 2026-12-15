@@ -229,9 +229,19 @@ def plan_robust(m, s0, guard, scen, threshold=50.0, beam=150, depth=15, n_cand=1
     cands = []
     tw = kw.get('time_weight', 0.02)      # the SAME time cost that generated the candidates
     best, val = plan(m, s0, guard, beam, depth, collect=cands, n_cand=n_cand, **kw)
+    inc = None
     if incumbent:        # the previous plan's remainder competes too, with a small head start
         inc = [a for a in incumbent if a[0] != 'home'] + [('home',)]
-        cands.append((val, inc))
+        # ...but only if it is still legal from here (banned stack, empty face: `flip drop:YC1` with nothing
+        # loaded was ranked because simulate_open_loop silently skips illegal actions; 2026-12-15 P1 stall)
+        x = s0
+        for a in inc[:-1]:
+            x = apply(m, x, a, guard, check_home=False, check_scen=False)
+            if x is None:
+                inc = None
+                break
+        if inc is not None:
+            cands.append((val, inc))
     if not cands:
         return best, {'value': val}
     ranked = []
@@ -240,7 +250,7 @@ def plan_robust(m, s0, guard, scen, threshold=50.0, beam=150, depth=15, n_cand=1
         w = [sc.prob for sc in scen.scenarios]
         p_ok = sum(wi for wi, r in zip(w, res) if r[0] >= threshold)
         e_pts = sum(wi * (r[0] + r[3]) for wi, r in zip(w, res))   # own points + denial value
-        is_inc = bool(incumbent) and acts is cands[-1][1]
+        is_inc = inc is not None and acts is inc
         if is_inc:
             e_pts += hysteresis
         e_t = sum(wi * r[1] for wi, r in zip(w, res))

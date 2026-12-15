@@ -8,11 +8,9 @@ result, match clock) and what the robot has itself commanded/observed,
 exactly like a real ROS node limited to /odom, /scan, /camera/detections,
 /face_tool results and /game/time_remaining would be.
 
-Uses all 3 faces (9 boxes) before switching from picking to dropping, so one
-"collecting" run covers up to 3 stacks instead of a pick/drop/pick/drop
-shuttle - `self._mode` hysteresis ('collecting' <-> 'delivering') is what
-prevents immediately re-picking into a face freed by the first drop of a
-multi-box delivery run.
+This is the shared execution base: it turns a chosen target (pick / drop / home / ...)
+into docking, driving, tool calls and belief updates. It does not choose targets:
+`_decide` is implemented by PlannerBrain (planner_brain.py), the only brain.
 
 Navigation is split in two: the coarse leg to a pre-approach point (or home)
 is exposed via Command.goal_pose for a Nav2-driving node to handle (real
@@ -24,14 +22,9 @@ nav2_params_sim.yaml: 0.05m / any heading) is too loose for that last bit.
 headless.py has no Nav2 at all, so it always uses vx/vy/wz and ignores
 goal_pose - this class's own GridPlanner-based follower (used to compute
 vx/vy/wz regardless of stage) is what makes that path work standalone.
-
-v1 does not use the flip/door mechanic (vertical boxes, circle zones) - a
-scoring optimization on a working baseline, natural next step.
 """
 
-import json
 import math
-import os
 import re
 
 from table_sim.field import Spot, StackSpec
@@ -41,7 +34,8 @@ from table_sim.geometry import (polygon_from_truncated_triangle, rect_poly, sat_
 from table_sim.gridplan import GridPlanner
 
 from .belief import StackBelief
-from .fallback_policy import DISCARD, SHORT_PILE, TOWERS, choose_free_box, door_fallback
+from .fallback_policy import choose_free_box
+from .keepout import dist_outside_polygon
 from .opponent_tracker import OpponentTracker
 
 
@@ -50,17 +44,21 @@ class Observation:
     __slots__ = ('t', 'active', 'time_left', 'pose', 'ranges', 'angle_min',
                  'angle_inc', 'lidar_yaw', 'cam', 'tool_busy', 'result',
                  'flip_busy', 'flip_result', 'opp_xy', 'evac', 'opp_est',
-                 'load', 'spots', 'free_boxes', 'sensor_events')
+                 'load', 'spots', 'free_boxes', 'sensor_events', 'goal_live')
 
     def __init__(self, t, active, time_left, pose, ranges, angle_min, angle_inc,
                  lidar_yaw, cam, tool_busy, result, flip_busy=False, flip_result=None, opp_xy=None, evac=None,
-                 opp_est=None, load=None, spots=None, free_boxes=None, sensor_events=None):
+                 opp_est=None, load=None, spots=None, free_boxes=None, sensor_events=None, goal_live=None):
         # Sensor node / face_tool_node data (None = not available, e.g. headless --no-sensors):
         # load = the /robot/load JSON as a dict; spots = [{index, name, label, state, reappeared, x, y, yaw,
         # age_s}] (age_s current); free_boxes = [{id, in_opponent_zone, state, x, y, yaw, age_s}];
         # sensor_events = [{event, arg, seq}] new since the last step. result = (face, mode, ok, count, msg);
         # mode 4 (PREPARE_PICK) result count = stack height in front of face 0 (255 unknown).
         self.load, self.spots, self.free_boxes = load, spots, free_boxes
+        # ROS wrapper: is a Nav2 goal (NavigateToPose / FollowPath) really sent and alive? False = none (rejected,
+        # aborted, never sent): the robot cannot move, so that time is not 'stuck' (blocked_t is not counted).
+        # None = unknown (headless): counted as before.
+        self.goal_live = goal_live
         self.sensor_events = sensor_events or []
         self.opp_xy = opp_xy      # (x, y) of the opponent from an external beacon, or None (lidar only)
         # Opponent estimate from opponent_node (ROS): (x, y, vx, vy, sigma, age_s), or None.
@@ -174,7 +172,6 @@ class StrategyCore:
         # zero instead of snapping a fresh P-controller onto whatever
         # heading the coarse leg happened to leave us at.
         self.dock_heading_blend_dist = float(p.get('dock_heading_blend_distance_m', 0.3))
-        self.go_home_margin = float(p.get('go_home_margin_s', 5.0))
         # Opponent avoidance only applies to the final, direct-controlled
         # pick/drop approach (_goto's plan=False case) - the coarse legs
         # (Command.goal_pose set) are driven by Nav2, whose own local
@@ -256,6 +253,9 @@ class StrategyCore:
         self.backout_vertical = float(p.get('backout_vertical_m', 0.15))
         self.backout_loaded = float(p.get('backout_loaded_m', 0.20))      # after a drop with boxes still held
         self.backout_pick = float(p.get('backout_pick_m', 0.13))          # after a pick (0 = no back-out)...
+        self.steal_backout_clear = float(p.get('steal_backout_clear_m', 0.5))   # steal: back out until the centre is this far outside the castle
+        self.steal_backout_max = float(p.get('steal_backout_max_m', 1.0))        # ...at most this long
+        self.steal_backout_table_margin = float(p.get('steal_backout_table_margin_m', 0.12))   # ...and not closer than this to the border
         self.backout_pick_border = float(p.get('backout_pick_border_m', 0.25))   # ...of a stack this close to the border
         # stop at the Nav2 -> direct-docking handover (no carried-over side speed) for at most this long
         self.dock_settle_s = float(p.get('dock_settle_s', 0.3))
@@ -273,8 +273,7 @@ class StrategyCore:
         self.verify_timeout = float(p.get('verify_timeout_s', 3.0))
 
         self.blocked_timeout = float(p.get('blocked_timeout_s', 2.5))
-        # Separate from blocked_timeout above (which Max set to effectively
-        # infinite so a due pick/drop is never abandoned) - a backout is
+        # Separate from blocked_timeout above - a backout is
         # just a cosmetic step-back after a successful drop, not a
         # strategic target, so it must NEVER be allowed to hang: _goto's
         # opponent-avoidance (see selectSafeVelocity-equivalent block
@@ -296,6 +295,7 @@ class StrategyCore:
         self.free_box_max = float(p.get('free_box_max_m', 2.5))             # never farther than this from us
         self.drop_ban_s = float(p.get('drop_failed_ban_s', 10.0))
         self.planner = GridPlanner(field.length, field.width, res=0.04)
+        self._goal_live = None       # Observation.goal_live of this step
         self._direct_target = None   # (x, y, th) of this tick's direct move, see Command.direct_pose
         self.pose = (0.0, 0.0, 0.0)
 
@@ -306,26 +306,14 @@ class StrategyCore:
         # World's flip rule: the flip-face stack fully inside our castle (the robot centre may be outside)
         self.flipmap = FlipMap(field, team, self.r_in, self.face_angles[self.flip_face])
         self._flipgo_want, self._flipgo_pose = True, None
-        self.use_vertical_zones = bool(p.get('use_vertical_zones', True))
         # Door (2 vertical posts + horizontal lid) on this own-team zone label.
         self.door_label = p.get('door_zone')
         self.door_min_time = float(p.get('door_min_time_s', 30.0))
-        self.final_idx = str(p.get('final_zone_index', 5))
-        # a pick is only worth starting if its boxes can still be delivered
-        self.pick_slack = float(p.get('pick_min_slack_s', 22.0))
 
-        # Exact drop dock poses Max tuned by hand in the table-reference
-        # artifact's dock-pose editor (dock_poses.json: {label: {x, y,
-        # yaw_deg, approach_deg?}}, circle zones as <label>_L/_C/_R - only
-        # _C is loaded here, the centre-slot dock pose; see _dock_spot for
-        # how one of the other 2 fixed slots is targeted instead).  Keyed
-        # by zone label (Y1..Y5, YC1..YC4) -> the raw calibrated pose/face,
-        # bypassing the geometric drop_spots()/_best_face computation
-        # entirely for these - Max: "use the docking position on artifact."
-        # The actual Spot is built on demand by _dock_spot (not baked here)
-        # since a circle zone's dock pose depends on which of the 3
-        # vertical slots is about to be dropped - see _next_slot.
-        self._dock_override = self._load_dock_overrides(p.get('dock_poses_file'))
+        # Drop dock poses from the field yaml (`docks:`), keyed by zone label (Y1..Y5, YC1..YC4): the
+        # raw calibrated pose/face. The actual Spot is built on demand by _dock_spot, since a circle
+        # zone's dock pose depends on which of the 3 vertical slots is about to be dropped.
+        self._dock_override = self._load_dock_overrides()
         # Flip spot for a stack picked outside the castle: the Y5 dock area (most room) -
         # same pose as PlanModel.flip_spot.
         y5 = next((z for z in field.team_zones(team) if z.shape == 'rect' and z.label.endswith('5')), None)
@@ -345,7 +333,7 @@ class StrategyCore:
 
         self.reset()
 
-    def _load_dock_overrides(self, path):
+    def _load_dock_overrides(self):
         overrides = {}
         # Dock poses from the field yaml (`docks:`, Max): the reference. yaw there is the heading of
         # the dropping face; stored here as the body yaw with face 0 dropping (the brain re-derives
@@ -358,46 +346,29 @@ class StrategyCore:
             overrides[zone.label] = dict(x=x, y=y, yaw=_wrap(h - self.face_angles[face]),
                                          approach=_wrap(h + math.pi), face=face,
                                          zone=zone.name, shape=zone.shape)
-        if not path or not os.path.exists(path):
-            return overrides
-        with open(path) as f:
-            data = json.load(f)
-        poses = data.get('poses', {})
-        for key, pose in poses.items():
-            if '_' in key:
-                base, pos = key.rsplit('_', 1)
-                if pos != 'C':   # only the artifact's centre pose is loaded - _dock_spot shifts off it
-                    continue
-                label = base
-            else:
-                label = key
-            zone = next((z for z in self.field.team_zones(self.team) if z.label == label), None)
-            if zone is None or label in overrides:      # the field's dock pose wins
-                continue
-            x, y = float(pose['x']), float(pose['y'])
-            yaw = math.radians(float(pose['yaw_deg']))
-            approach = math.radians(float(pose['approach_deg'])) if 'approach_deg' in pose else None
-            # Circle zones only ever receive flipped boxes off flip_face
-            # (world.py hard rule) - the working face there is always
-            # flip_face, never inferred from yaw.
-            face = self.flip_face if zone.shape == 'circle' else self._dock_face(x, y, yaw, zone.x, zone.y)
-            overrides[label] = dict(x=x, y=y, yaw=yaw, approach=approach,
-                                    face=face, zone=zone.name, shape=zone.shape)
         return overrides
 
-    def _next_slot(self, face):
-        """Lowest-index vertical slot still believed occupied on `face`, or
-        None if none are (e.g. a non-circle drop, or nothing flipped) -
-        FIFO matches the load order (_decide_flip/obs.flip_result sets
-        slots 0..n-1 for n boxes, same as world.py), and world.py's own
-        zone_under_face resolves a drop to the lowest-index occupied slot
-        whose footprint actually overlaps the zone - so as long as the dock
-        pose below puts ONLY that slot over the zone, this stays in sync
-        with which box really lands, with no ground-truth feedback needed."""
-        for s, occupied in enumerate(self.vertical_slots[face]):
-            if occupied:
-                return s
-        return None
+    def _steal_backout_len(self, x, y, ang):
+        """Length of the back-out after a steal pick: along the dock axis (the robot moves in -ang, away from
+        the pile) until the robot centre is steal_backout_clear_m outside the opponent castle polygon. Capped
+        at steal_backout_max_m and stopped steal_backout_table_margin_m before the table border (the polygon
+        itself bounds nothing else: our own objects are not checked, the opponent safety filter is on)."""
+        poly = self.field.keepout_poly(self.team)
+        if poly is None or len(poly) < 3:
+            return self.backout_pick
+        poly = [(float(a), float(b)) for a, b in poly]
+        ux, uy = -math.cos(ang), -math.sin(ang)
+        m, L, W = self.steal_backout_table_margin, self.field.length, self.field.width
+        best, d, step = 0.0, 0.0, 0.01
+        while d < self.steal_backout_max:
+            d += step
+            px, py = x + ux * d, y + uy * d
+            if not (m <= px <= L - m and m <= py <= W - m):
+                break
+            best = d
+            if dist_outside_polygon(px, py, poly) >= self.steal_backout_clear:
+                break
+        return best
 
     def _in_dock_corridor(self, sp, heading, lat_tol=0.03, yaw_tol=math.radians(10.0)):
         """Robot on the approach line between the approach point and the dock (sideways within
@@ -568,15 +539,6 @@ class StrategyCore:
         _, x, y, h = d
         return Spot('drop', zone_name, x, y, h, x - 0.20 * math.cos(h), y - 0.20 * math.sin(h))
 
-    def _dock_face(self, x, y, yaw, zx, zy):
-        to_zone = math.atan2(zy - y, zx - x)
-        best, best_d = 0, 1e9
-        for f, fa in enumerate(self.face_angles):
-            d = abs(_wrap(yaw + fa - to_zone))
-            if d < best_d:
-                best_d, best = d, f
-        return best
-
     def reset(self):
         """Full state reset - belief, tracker, target, everything mutable.
         Call this whenever the match/world resets (e.g. on /sim/reset):
@@ -613,7 +575,7 @@ class StrategyCore:
         # ground truth - only our own flip/drop results.
         self.vertical_slots = [[False, False, False] for _ in self.face_angles]
         self._target_slot = None        # which vertical slot the current drop targets, or None
-        self._mode = 'collecting'       # 'collecting' (pick up to all faces) | 'delivering' (drop them all)
+        self._mode = 'collecting'       # constant: only read by strategy_node / headless for display
         self._door_phase = 'none'       # none -> posts -> done | abandoned
         self._door_zone_label = None    # zone the door is being built in (fixed by config or first posts)
         self.target_kind = None         # 'pick' | 'drop' | 'home' | 'backout' | None
@@ -621,7 +583,7 @@ class StrategyCore:
         self.spot = None
         self._backout_target = None     # (x, y, th) while target_kind == 'backout'
         self._settle_until = -1.0       # final docking waits for the robot to stop until this time
-        self._forced_face = None        # set by _decide: this pick must use this exact face
+        self._forced_face = None        # set by the brain: this pick must use this exact face
         self.face = 0                   # which of our faces this target uses
         self.stage = 'approach'         # 'approach' -> ['verify'] -> 'final'
         self.path = []
@@ -736,8 +698,7 @@ class StrategyCore:
         offset between face_heading and the face's body-frame angle, which
         ignored where we're currently facing and so didn't reliably pick
         the face needing the least turning). `avoid`: faces to only use if
-        nothing else qualifies (flip_face while it's reserved for a pending
-        circle-zone drop - see _circle_zones_pending)."""
+        nothing else qualifies."""
         th = self.pose[2]
         best, best_d = None, 1e9
         for f, a in enumerate(self.face_angles):
@@ -761,21 +722,6 @@ class StrategyCore:
                 best, best_d = f, d
         return best
 
-    def _circle_zones_pending(self):
-        """True if some circle (V) zone of ours still has capacity left -
-        while true, flip_face's load should be reserved for it rather than
-        spent on a generic rect (H) drop (see the 'loaded' face-selection
-        call sites)."""
-        if not self.use_vertical_zones:
-            return False
-        counts = self.belief.zone_counts()
-        # Circles hold up to 3 now (world.py) but the current choreography
-        # only wants 1 each before moving on (belief.py's best_drop uses the
-        # same target=1) - match that here so flip_face isn't reserved any
-        # longer than it actually needs to be.
-        return any(z.shape == 'circle' and not self.belief.is_excluded(z) and counts.get(z.name, 0) < 1
-                   for z in self.field.team_zones(self.team))
-
     def _opponent_blocks(self, gx, gy):
         """True if a believed-current opponent position sits too close to
         (gx, gy) to safely commit to it as a coarse-leg Nav2 goal. Only
@@ -790,115 +736,9 @@ class StrategyCore:
         return math.hypot(gx - opp.x, gy - opp.y) < self.opponent_goal_clearance
 
     def _decide(self, obs):
-        t, time_left = obs.t, obs.time_left
-        hx, hy, _ = self.field.start_pose(self.team)
-        eta_home = _eta(self.pose[:2], (hx, hy), self.vmax) + self.go_home_margin
-        carried = sum(self.faces)
-        # A vertical face can't be picked onto regardless of count (world.py:
-        # "drop all boxes first") - only count faces that are actually
-        # pickable, not just under capacity.
-        free_face = any(n == 0 and not v for n, v in zip(self.faces, self.vertical))
-        self._forced_face = None
-        self._drop_face, self._discard = None, False
-
-        if time_left < eta_home:
-            return 'home', None
-
-        skip = {name for name, until in self._skip_until.items() if until > t}
-
-        if carried == 0:
-            self._mode = 'collecting'
-        elif not free_face:
-            self._mode = 'delivering'
-        elif self._mode == 'delivering' and time_left >= eta_home + self.pick_slack:
-            # A face freed up mid-delivery (e.g. just dropped Y1) while
-            # we're still carrying elsewhere (flip_face mid-feeding circles).
-            # Max's choreography picks P1/P3 back in once the due drop
-            # reaches the first circle zone (YC1), NOT right after Y1 -
-            # Y1 -> Y3 is a strictly-sequential pair that must finish
-            # dropping before picking resumes (see belief.due_order/
-            # first_interleave_order). still_sequential guards that: a due
-            # zone of None (nothing left to drop) doesn't block it either.
-            due = self.belief.best_drop(include_vertical=self.use_vertical_zones)
-            still_sequential = due is not None and self.belief.due_order(due) < self.belief.first_interleave_order()
-            if not still_sequential and self.belief.next_pick(exclude=skip, opp=self.tracker.opp) is not None:
-                self._mode = 'collecting'
-
-        if self._door_phase == 'posts':
-            self._mode = 'delivering'   # finish the lid before picking anything
-
-        if self._mode == 'collecting' and time_left >= eta_home + self.pick_slack:
-            s = self.belief.next_pick(exclude=skip, opp=self.tracker.opp)
-            fb = self._free_box_on_the_way(t, skip, s)
-            if fb is not None:
-                return 'pick', fb       # loose boxes (lost, pushed over, dropped): small detour and worth it
-            if s is not None:
-                # If this stack is pinned to feed a circle zone (P1 -> YC1,
-                # P2 -> YC4), land it on flip_face from the start - picking
-                # it onto whichever face is heading-optimal right now (the
-                # generic rule) can strand it somewhere that can never be
-                # flipped, with nothing left at the stack to pick again later.
-                if self.belief.is_pinned(s) and self.faces[self.flip_face] < self.capacity:
-                    self._forced_face = self.flip_face
-                return 'pick', s
-            self._mode = 'delivering'   # nothing left in the pick order - deliver what we already have
-
-        if carried > 0:
-            # Strict order: best_drop always returns the DUE zone now, never
-            # skips a blacklisted one to a later zone (see belief.py). So
-            # there's exactly one drop candidate to consider each tick, not
-            # a "try this, else try anything else" ladder.
-            z = self.belief.best_drop(include_vertical=self.use_vertical_zones)
-            if z is None:
-                return 'home', None
-            if z.shape == 'circle' and self.faces[self.flip_face] == 0:
-                # Can't flip an empty face - Max: specific zones are
-                # paired with the stack that should feed them (P1 -> YC1,
-                # P2 -> YC4): go get that one on flip_face specifically.
-                # Guarded by believed_count so a stack already emptied
-                # (e.g. picked onto the wrong face before this zone's pin
-                # existed, or just unlucky timing) doesn't get retried
-                # forever - falls through to 'wait' instead, holding for
-                # the due zone rather than advancing to a different one.
-                req = self.belief.required_pick(z)
-                if (req is not None and req.name not in skip
-                        and self.belief.believed_count(req, t) >= 0.5):
-                    self._forced_face = self.flip_face
-                    return 'pick', req
-                return 'wait', None
-            if z.shape == 'rect' and z.label[1:] == self.final_idx:
-                extra = self._extra_drop_zone(z)
-                if extra is not None:
-                    return 'drop', extra
-            if self._door_label_of(z) and self._door_phase == 'none':
-                ff = self.flip_face
-                if self.faces[ff] != 3:
-                    alt = self._short_door_load(ff) if 0 < self.faces[ff] < 3 and not self.vertical[ff] else None
-                    if alt is not None:
-                        return 'drop', alt
-                    # Door needs a full fresh stack on flip_face.
-                    nxt = (self.belief.next_pick(exclude=skip, opp=self.tracker.opp)
-                           if (self.faces[ff] == 0 and time_left >= self.door_min_time) else None)
-                    if nxt is None and self.faces[ff] == 0 and time_left >= self.door_min_time:
-                        nxt = next((sp for sp in self.belief.dyn.values() if sp.name not in skip
-                                    and self.belief.believed_count(sp, t) >= 2.5), None)   # 3 lying boxes
-                    if nxt is not None:
-                        self._forced_face = ff
-                        return 'pick', nxt
-                    self._door_phase = 'abandoned'
-                    self.debug.say('door abandoned: no full stack on flip face')
-                elif time_left < self.door_min_time:
-                    self._door_phase = 'abandoned'
-            # The whole trip (dock, drop, back home) must fit, with slack for
-            # detours/flip - straight-line ETAs are optimistic, hence the 1.5.
-            ov = self._dock_override.get(z.label)
-            sx, sy = (ov['x'], ov['y']) if ov else (z.x, z.y)
-            need = (1.5 * (_eta(self.pose[:2], (sx, sy), self.vmax) + _eta((sx, sy), (hx, hy), self.vmax))
-                    + self.go_home_margin + 3.0 + (8.0 if z.shape == 'circle' else 0.0))
-            if time_left < need:
-                return 'home', None
-            return 'drop', z
-        return 'home', None
+        """Target choice: (kind, obj) with kind 'pick' | 'drop' | 'home' | 'look' | 'flip' | 'regrip'.
+        Implemented by PlannerBrain."""
+        raise NotImplementedError
 
     def _face_drop_pose(self, face):
         """Where boxes just released from `face` actually end up, in our
@@ -976,37 +816,24 @@ class StrategyCore:
         return sp
 
     def _side_blocked(self, kind, obj, side, spot):
-        """Hook: is this approach side of `obj` known to be blocked right now? (rule brain: never)"""
+        """Hook: is this approach side of `obj` known to be blocked right now? (PlannerBrain)"""
         return False
 
     def _pick_goal_blocked(self, obj, spot):
-        """Hook: defer a pick because of the opponent near its pre-pose? The rule brain does (old broad
-        check); PlannerBrain does not (its watchdog applies the tight 'opponent is taking it' rule)."""
-        return self._opponent_blocks(spot.pre_x, spot.pre_y)
+        """Hook: defer a pick because of the opponent near its pre-pose? (PlannerBrain: never)"""
+        return False
 
     def _stuck_pick(self, obs):
-        self._skip_until[self.target_obj.name] = obs.t + 15.0
+        """Hook: the pick target was abandoned as stuck. (PlannerBrain)"""
 
     def _stuck_drop(self, obs):
-        # Short blacklist, not pick's 15s: an opponent camping on
-        # one zone shouldn't take it off the table for long, and
-        # with only 5 own zones (vs. 10 stacks) we need to come
-        # back to it sooner once the approach is actually clear.
-        self._skip_until[self.target_obj.name] = obs.t + 3.0
-        # Also rotate to the next curated approach side (see
-        # _spot_for) - a zone/stack with only one side just retries
-        # that same one, but any with more than one stops re-aiming
-        # at whichever got blocked every retry.
-        name = self.target_obj.name
-        self._drop_retry_offset[name] = self._drop_retry_offset.get(name, 0) + 1
+        """Hook: the drop target was abandoned as stuck. (PlannerBrain)"""
 
     def _stuck_other(self, obs):
         """Hook for target kinds the base class does not know (PlannerBrain: 'look')."""
 
     def _pick_failed(self, obj, message):
-        """Hook: a pick of `obj` was refused (e.g. 'no stack in reach')."""
-        if obj.name.startswith('fb'):
-            self.belief._set(obj.name, 0, self._now)      # the lying box is not there
+        """Hook: a pick of `obj` was refused (e.g. 'no stack in reach'). (PlannerBrain)"""
 
     def _look_step(self, obs, dt):
         """Hook: PlannerBrain's scouting target."""
@@ -1080,7 +907,10 @@ class StrategyCore:
             px, py, peth = self._prev_xy
             moved = math.hypot(x - px, y - py) > 0.01
             turning = abs(peth) - abs(eth) > 0.01
-            self.blocked_t = 0.0 if (moved or turning) else self.blocked_t + dt
+            # no Nav2 goal alive (never sent / rejected / aborted): the robot was not commanded to move, the
+            # time must not count against the target (the wrapper resends; 2026-12-15 P1 'stuck' without a goal)
+            self.blocked_t = 0.0 if (moved or turning) else (
+                self.blocked_t if self._goal_live is False else self.blocked_t + dt)
         else:
             self.blocked_t = 0.0
         self._prev_xy = (x, y, eth)
@@ -1167,6 +997,7 @@ class StrategyCore:
     # ---------------------------------------------------------------- step
     def step(self, obs, dt):
         self._direct_target = None
+        self._goal_live = getattr(obs, 'goal_live', None)
         cmd = self._step_inner(obs, dt)
         ev = getattr(obs, 'evac', None)
         if cmd.goal_pose is not None and ev is not None:
@@ -1213,7 +1044,6 @@ class StrategyCore:
             self.debug.say(f'{o.label} is gone (sensor), re-targeting')
             self._skip_until[o.name] = t + 15.0
             self._reset_target()
-        self.belief.banned_zones = {lbl for lbl, until in self._drop_ban.items() if until > t}
 
     def _reconcile_load(self, obs):
         """/robot/load is the truth about what is on the faces. A count below ours (box lost, pick that
@@ -1277,61 +1107,6 @@ class StrategyCore:
                               nothing_else)
         return self.belief.dyn.get(key) if key else None
 
-    def _discard_zone(self, n):
-        """A built wall of ours with a discard dock (field discard_docks:) that takes `n` more boxes and whose
-        neighbouring towers (the dock stands on the diagonal between two circles) are built or not wanted."""
-        zc = self.belief.zone_counts()
-        off = self.r_in + self.field.box_width / 2 + 0.003
-        for zname, dx, dy, h in self.field.discard_docks.get(self.team, []):
-            z = next((z for z in self.field.team_zones(self.team) if z.name == zname), None)
-            if z is None or self._door_label_of(z) or zc.get(zname, 0) < z.capacity:
-                continue
-            if self.field.discard_max_boxes - zc.get(zname, 0) < n:
-                continue
-            cx, cy = dx + off * math.cos(h), dy + off * math.sin(h)
-            if any(c.shape == 'circle' and zc.get(c.name, 0) == 0 and not self.belief.is_excluded(c)
-                   and math.hypot(c.x - cx, c.y - cy) < 0.35 for c in self.field.team_zones(self.team)):
-                continue                # a tower is still to be built there: the discard would block its dock
-            return z
-        return None
-
-    def _short_door_load(self, ff):
-        """Face `ff` is meant for the door but holds fewer than 3 boxes (Max, 2026-11-28): towers in free
-        circle zones first; else discard them next to a built wall and fetch a fresh stack of 3; else, only
-        when no box is believed available anywhere and the other faces are empty, a short pile in the door
-        zone instead of the door. Returns the zone to drop on (or None: the usual logic goes on)."""
-        n, t, zc = self.faces[ff], self._now, self.belief.zone_counts()
-        free = [z for z in self.field.team_zones(self.team)
-                if not self.belief.is_excluded(z) and z.label not in self.belief.banned_zones and zc.get(z.name, 0) == 0
-                and not self._door_label_of(z) and z.label[1:] != self.final_idx]
-        circles = [z for z in free if z.shape == 'circle'] if self.use_vertical_zones else []
-        counts = self.belief.available_counts(t)
-        discard = self._discard_zone(n)
-        what = door_fallback(n, len(circles), discard is not None, any(c >= 2.5 for c in counts),
-                             any(c >= 0.5 for c in counts),
-                             sum(self.faces[g] for g in range(len(self.faces)) if g != ff))
-        if what == TOWERS:
-            # a tower whose rule is met (YC1: Y1+Y3 built, YC4: Y2+Y4) first, then the drop_sequence order; all 4 circles count
-            need = {'C1': ('1', '3'), 'C4': ('2', '4')}
-            built = {z.label[1:] for z in self.field.team_zones(self.team) if zc.get(z.name, 0) > 0}
-            met = lambda c: all(r in built for r in need.get(c.label[1:], ()))
-            z = min(circles, key=lambda c: (not met(c), self.belief.due_order(c)))
-            self.debug.say(f'door load is {n}, building towers ({z.label}) first')
-            return z
-        if what == DISCARD:
-            self._discard, self._drop_face = True, ff
-            self.debug.say(f'door load is {n}, discarding it at {discard.label}, then a fresh stack for the door')
-            return discard
-        if what == SHORT_PILE:
-            z = next((z for z in self.field.team_zones(self.team) if self._door_label_of(z)
-                      and not self.belief.is_excluded(z) and zc.get(z.name, 0) == 0), None)
-            z = z or min((z for z in free if z.shape == 'rect'), key=self.belief.due_order, default=None)
-            if z is not None:
-                self._drop_face = ff
-                self.debug.say(f'door load is {n}, nothing left to fetch: a short pile at {z.label} instead of the door')
-            return z
-        return None
-
     def _on_prepare(self, obs):
         """PREPARE_PICK result: the stack height in front of face 0 (255 unknown). 0 -> it is empty, skip it."""
         _face, _mode, ok, count, _msg = obs.result
@@ -1387,33 +1162,6 @@ class StrategyCore:
             self.v = self._vel_est[:2]
             self.wz = self._vel_est[2]
 
-    def _extra_drop_zone(self, final_zone):
-        """Before the last drop (final_zone) the robot must enter with only the
-        final dock's face loaded, and that face should hold a full wall (3).
-        Return an already-built own rect zone that can take the surplus boxes
-        as +1 extras, or None."""
-        d = self._dock_override.get(final_zone.label)
-        fz = d['face'] if d else None
-        surplus = [f for f, n in enumerate(self.faces)
-                   if n > 0 and not self.vertical[f] and (f != fz or n < 3)]
-        if not surplus and sum(n for f, n in enumerate(self.faces) if f != fz) == 0:
-            return None
-        counts, cap = self.belief.zone_counts(), self.field.zone_max_boxes
-        best, best_d = None, 1e9
-        for z in self.field.team_zones(self.team):
-            ov = self._dock_override.get(z.label)
-            if (z.shape != 'rect' or z is final_zone or ov is None or ov['face'] not in surplus
-                    or self.belief.is_excluded(z)):
-                continue
-            c = counts.get(z.name, 0)
-            if (c < z.capacity or c >= cap or (self._door_label_of(z) and (
-                    self._door_phase != 'done' or not self.field.door_accepts_extras))):
-                continue
-            dist = math.hypot(z.x - self.pose[0], z.y - self.pose[1])
-            if dist < best_d:
-                best, best_d = z, dist
-        return best
-
     def _note_off_centre(self, zone, message):
         """World refused a drop as 'not centred (along +3 cm, across -5 cm, ..)': shift
         this zone's dock by the opposite amount (zone frame) so the retry is centred."""
@@ -1432,26 +1180,9 @@ class StrategyCore:
         lbl = self.door_label or self._door_zone_label
         return zone is not None and lbl is not None and zone.label == lbl
 
-    def _door_due(self):
-        """The door zone is the next drop and we still mean to build the door."""
-        if self._door_phase not in ('none', 'posts') or self.door_label is None:
-            return False
-        z = self.belief.best_drop(include_vertical=self.use_vertical_zones)
-        return self._door_label_of(z)
-
     def _wants_vertical(self):
-        """Should flip_face's horizontal load be flipped vertical now? Only for
-        a circle-zone tower or the door posts - otherwise a flipped face would
-        turn a plain rect drop into accidental door posts."""
-        if self._circle_zones_pending():
-            return True
-        return (self._door_phase == 'none' and self._door_due()
-                and self.faces[self.flip_face] == 3)
-
-    def _door_posts_now(self, n):
-        """Target is the door zone, no post down yet, and a full stack to post."""
-        return (self.target_obj is not None and self._door_label_of(self.target_obj)
-                and self._door_phase == 'none' and n == 3)
+        """Should flip_face's horizontal load be flipped vertical now? (PlannerBrain)"""
+        return False
 
     def _zone_flip_pose(self):
         """The configured flip pose of the circle zone this flip-face drop is for (YC1/YC4), else None."""
@@ -1482,9 +1213,8 @@ class StrategyCore:
         return _wrap(h - self.face_angles[self.flip_face])
 
     def _expects_vertical(self, n):
-        """Does the drop target want the flip-face load vertical (door posts)?
-        The rule brain: only a full stack at its door zone. PlannerBrain overrides."""
-        return self._door_posts_now(n)
+        """Does the drop target want the flip-face load vertical (door posts)? (PlannerBrain)"""
+        return False
 
     def _wants_horizontal(self):
         """A vertical load on flip_face headed for a rect zone: un-flip it (door
@@ -1550,12 +1280,12 @@ class StrategyCore:
             self._floor_pile, self._floor_tries = None, 0
 
     def _hold_for_flip(self, obs):
-        """Stop and wait for a flip before driving to the target? The rule brain never does."""
+        """Stop and wait for a flip before driving to the target? (PlannerBrain)"""
         return False
 
     def _watch_target(self, obs):
         """Every tick with a target: drop it (return True) if it is no longer worth going to.
-        The rule brain never does (PlannerBrain overrides)."""
+        (PlannerBrain)"""
         return False
 
     def _decide_flip(self, obs):
@@ -1605,7 +1335,7 @@ class StrategyCore:
             self._on_prepare(obs)
         elif obs.result is not None:
             face, mode, success, count, message = obs.result
-            backout, was_vertical = False, False
+            backout, was_vertical, steal_bo = False, False, False
             if mode == 0 and self.target_kind == 'pick' and self.target_obj is not None \
                     and self.target_obj.name == 'floor':
                 if success:
@@ -1643,6 +1373,10 @@ class StrategyCore:
                     o = self.target_obj
                     edge = min(o.x, self.field.length - o.x, o.y, self.field.width - o.y)
                     backout = self.backout_pick > 0 and edge <= self.backout_pick_border
+                    if sz and self.field.zone(sz).team != self.team:
+                        # stole an enemy pile: we stand inside their castle (keep-out ON), back out along the
+                        # dock axis until the centre is steal_backout_clear_m outside the polygon
+                        backout = steal_bo = True
                 else:
                     self._pick_failed(self.target_obj, message)
                 self.debug.say(f'pick {self.target_obj.label}: {message}')
@@ -1685,7 +1419,6 @@ class StrategyCore:
                     z = self.target_obj
                     if 0 < self.belief.zone_counts().get(z.name, 0) < z.capacity and not (
                             self._door_phase == 'posts' and self._door_label_of(z)):
-                        self.belief.closed_zones.add(z.label)      # a short load: the pile stays as it is
                         if self._door_label_of(z) and self._door_phase == 'none':
                             self._door_phase = 'abandoned'         # a short pile instead of the door
                         self.debug.say(f'{z.label}: only {self.belief.zone_counts()[z.name]} box(es), closed')
@@ -1737,6 +1470,9 @@ class StrategyCore:
                     # costmap footprint is the loaded circle; at an edge stack the robot centre is 0.22 m
                     # from the table border, inside it - step back from the wall before Nav2 plans
                     bd = self.backout_pick
+                    if steal_bo:
+                        bd = self._steal_backout_len(x, y, face_dir)
+                        self.debug.say(f'steal pick: backing out {bd:.2f} m along the dock axis')
                 elif mode == 1 and was_vertical:
                     bd = self.backout_vertical
                 else:
@@ -1836,8 +1572,6 @@ class StrategyCore:
             kind, obj = self._decide(obs)
             if kind == 'home':
                 self.target_kind, self.target_obj, self.spot = 'home', None, None
-            elif kind == 'wait':
-                pass  # target_kind stays None - hold position, retry next tick
             elif kind == 'look':
                 # obj = the scouting viewpoint (PlannerBrain: drive there, look at the stacks, replan)
                 self.target_kind, self.target_obj, self.spot = 'look', None, None
@@ -1916,10 +1650,8 @@ class StrategyCore:
                     face = self._forced_face
                     self.target_kind, self.target_obj, self.spot, self.face = kind, obj, spot, face
                 else:
-                    avoid = {self.flip_face} if (kind == 'drop' and self._circle_zones_pending()) else ()
                     face = (self._drop_face if (kind == 'drop' and self._drop_face is not None)
-                            else self._best_face(spot.face_heading, 'free' if kind == 'pick' else 'loaded',
-                                                 avoid=avoid))
+                            else self._best_face(spot.face_heading, 'free' if kind == 'pick' else 'loaded'))
                     if face is None:
                         self.target_kind, self.target_obj, self.spot = 'home', None, None
                     else:

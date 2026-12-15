@@ -31,6 +31,7 @@ def build_guard(model, rules):
     labels = {s.label: i for i, s in enumerate(model.stacks)}
     seq, req, last, alone, first_ok, door_ok, pinned = [], [], [], [], set(), set(), set()
     tower_start = {}        # stack index -> zone index of the first tower of a load picked from it
+    tower_sweep = False     # every other standing load is swept from an end of the free circles too
     closes = []             # (wall zone, circle zone): the wall may not be dropped once the circle holds a box
     any_req = []            # (zone, {zones}): at least one of them dropped first
     pick_req = []           # (stack index, {stack indices that must be gone first})
@@ -48,6 +49,9 @@ def build_guard(model, rules):
             continue
         if 'door_only_in' in r:
             door_ok |= {zi(x) for x in r['door_only_in']}
+            continue
+        if r.get('tower_sweep'):
+            tower_sweep = True
             continue
         if 'tower_start' in r:
             tower_start.update({labels[k]: zi(v) for k, v in r['tower_start'].items()})
@@ -126,6 +130,27 @@ def build_guard(model, rules):
                         k += sgn
                     if nums.get(k) != z:
                         return False
+            elif (tower_sweep and a[2] == flip_face and s.vert[flip_face]
+                  and model.zones[z].shape == 'circle'):
+                # any other standing load (Max, 2026-12-15): swept from an end of the free circles, never back
+                # over a standing box - first tower at the lowest or highest free circle, then the next free
+                # one on the side that still has free circles
+                nums = {int(model.zone_label[i][-1]): i for i in range(len(model.zones))
+                        if model.zones[i].shape == 'circle'}
+                free = sorted(n for n, i in nums.items() if s.zbox[i] == 0)
+                c = int(model.zone_label[z][-1])
+                if c in free:
+                    if s.tlast < 0:
+                        if c not in (free[0], free[-1]):
+                            return False
+                    else:
+                        prev = int(model.zone_label[s.tlast][-1])
+                        up = [n for n in free if n > prev]
+                        down = [n for n in free if n < prev]
+                        if up and down:
+                            return False            # free circles on both sides: not swept from an end
+                        if c != (up[0] if up else (down[-1] if down else c)):
+                            return False
             if z in alone and sum(s.faces) != s.faces[a[2]]:
                 return False
             if door_ok and s.vert[a[2]] and model.zones[z].shape == 'rect' and z not in door_ok:

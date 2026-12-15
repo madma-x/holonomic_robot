@@ -239,6 +239,12 @@ class PlanModel:
         # Contact risk: picking where the opponent is (or will be) is penalised so the plan picks elsewhere.
         self.contact_w, self.contact_r, self.contact_now_s = 6.0, 0.9, 4.0
         self.opp_now = None       # (t, x, y, vx, vy) of the opponent when it is tracked
+        # Race test (set per plan by the brain): table stack index -> absolute match time the opponent
+        # gets to it. A pick we reach later than that (+ margin, within the horizon) is a lost race: no
+        # denial bonus, race_cost points instead. Empty = opponent position not fresh -> no race model.
+        self.race_eta, self.race_t0 = {}, 0.0
+        self.race_margin, self.race_cost, self.race_horizon = 1.0, 6.0, 8.0
+        self.opp_speed = 0.6      # learned opponent speed (m/s), for the brain's debug / race ETA
         self.opening, self.opening_bonus = (), 0.0     # preferred first picks (stack indices, in order)
         self.unseen, self.unseen_cost = set(), 3.0   # enemy piles assumed (not seen): picking one may find it empty
         self.deny_tau = 15.0      # denial fades with how long after our arrival the opponent would have taken it
@@ -600,20 +606,26 @@ def _apply(m: PlanModel, s: PlanState, action, check_home=True, check_scen=True)
                   + m.turn_time(s.head, h1))
         if not sz and m.near_opp_castle(si) and arrive + m.engage + n * m.per_box > m.keepout_from:
             return None                          # P9/P10 only while the opponent castle is not yet forbidden
-        if check_scen and m.scen is not None and m.scen.p_taken(si, arrive + m.engage) >= m.scen_p:
+        if (check_scen and m.scen is not None and si not in getattr(m, 'scen_exempt', ())
+                and m.scen.p_taken(si, arrive + m.engage) >= m.scen_p):
             return None
+        race = 0                                 # 1: we lose the race to the opponent, 2: exempt (steal blocker)
+        if (not sz and si in m.race_eta and arrive - m.race_t0 <= m.race_horizon
+                and m.race_eta[si] + m.race_margin <= arrive):
+            race = 2 if si in getattr(m, 'scen_exempt', ()) else 1
         t = arrive + m.engage + n * m.per_box
         if any(s.stacks[sj] > 0 for sj in m.crowd.get(si, ())):
             t += m.crowded_pick_s
         ns = replace(s, t=t, node=node, faces=_set(s.faces, f, s.faces[f] + n),
                      stacks=_set(s.stacks, si, s.stacks[si] - n),
                      picked=s.picked + (si,), last='pick', dock_f=f, head=h1,
-                     fbonus=_set(s.fbonus or (0.0,) * m.n_faces, f, _denial(m, si, arrive + m.engage)),
+                     fbonus=_set(s.fbonus or (0.0,) * m.n_faces, f, 0.0 if race else _denial(m, si, arrive + m.engage)),
                      stolen=_set(s.stolen or (False,) * m.n_faces, f, bool(sz)),
                      tsrc=si if (f == m.flip_face and not sz) else s.tsrc,
                      tlast=-1 if f == m.flip_face else s.tlast,
                      risk_cost=s.risk_cost + m.castle_risk(si, arrive + m.engage)
-                     + m.contact_risk(si, arrive + m.engage) + (m.unseen_cost if si in m.unseen else 0.0)
+                     + m.contact_risk(si, arrive + m.engage) + (m.race_cost if race == 1 else 0.0)
+                     + (m.unseen_cost if si in m.unseen else 0.0)
                      - m.opening_gain(s, si))
         return ns if _can_finish(m, ns, check_home) else None
 

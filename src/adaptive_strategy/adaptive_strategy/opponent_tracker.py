@@ -111,3 +111,30 @@ class OpponentTracker:
         self._dt_since_sighting = 0.0
         self.opp.age = 0.0
         return self.opp
+
+
+class OppSpeedEstimator:
+    """Learns how fast the opponent drives, during the match. Starts from a prior and only learns from
+    clean samples (opponent visible, position fresh, clearly moving). Asymmetric EMA (time based): it
+    climbs quickly towards faster samples (tau_up) and relaxes slowly towards slower ones (tau_down), so
+    it follows the opponent's cruise speed, not its average over braking / turning. Clamped to [lo, hi]."""
+
+    def __init__(self, prior=0.6, lo=0.3, hi=1.5, min_moving=0.1, tau_up=1.5, tau_down=6.0, max_sigma=0.3):
+        self.lo, self.hi, self.min_moving = lo, hi, min_moving
+        self.tau_up, self.tau_down, self.max_sigma = tau_up, tau_down, max_sigma
+        self.speed = min(hi, max(lo, prior))
+        self.n = 0
+
+    def update(self, opp, dt):
+        """opp: OpponentEstimate-like (x, y, vx, vy, sigma, visible, seen_ever); dt: seconds since last call."""
+        if not (opp.seen_ever and opp.visible and opp.sigma <= self.max_sigma) or dt <= 0:
+            return self.speed
+        v = math.hypot(opp.vx, opp.vy)
+        if v < self.min_moving:
+            return self.speed
+        v = min(self.hi, v)
+        tau = self.tau_up if v > self.speed else self.tau_down
+        self.speed += (1.0 - math.exp(-dt / tau)) * (v - self.speed)
+        self.speed = min(self.hi, max(self.lo, self.speed))
+        self.n += 1
+        return self.speed

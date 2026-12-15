@@ -75,8 +75,8 @@ Max and Claude.
 - **Drop constraints:** Y1 first → Y3 next with no pick in between (or Y2 → Y4).
   YC1 needs Y1 + Y3 dropped and P1 picked. YC4 needs Y2 + Y4 dropped and P2
   picked. Y5 is the last drop, made from inside the castle, then park.
-- Strategy goal: a **search-based** planner. The rule-based brain was built for
-  testing. See [docs/opponent_aware_planner.md](docs/opponent_aware_planner.md).
+- Strategy: a **search-based** planner (`PlannerBrain`, the only brain; the old rule-based
+  target choice was removed on 2026-12-15). See [docs/opponent_aware_planner.md](docs/opponent_aware_planner.md).
 
 ## Simulator: `src/table_sim` + `src/table_sim_interfaces`
 
@@ -142,8 +142,9 @@ the same controller. Handover: `FollowPath` first (preemption, speed kept),
 
 | file | role |
 |---|---|
-| `adaptive_strategy/core.py` | `StrategyCore` (the brain): `Observation`/`Command` dataclasses, pick/drop/go-home state machine, utility-based target scoring, flip/vertical-slot tracking for circle zones (own belief of `vertical_slots` per face, mirrors `world.py`'s ground truth without reading it). No ROS imports - runs under `table_sim/headless.py --brain adaptive_strategy.core:StrategyCore` for fast iteration (no Docker needed, even on the Mac host). |
-| `adaptive_strategy/belief.py` | `StackBelief`: our own occupancy belief (camera sighting > our own pick result > time-decayed prior), decay rate higher for enemy-side stacks - this is what makes "steal enemy stacks early, play safe late" fall out of one utility score instead of a hardcoded match-phase rule. Pick order is Max's fixed `pick_sequence` (not reordered by distance), with a semi-modular exception: if the due stack is in `contested_hi_group` and the opponent looks headed there, swap to a `contested_lo_group` alternative (params not yet set in `strategy.yaml` - currently a no-op until configured). Drop-zone fill order = `drop_sequence`/lowest-numbered not-yet-full zone. |
+| `adaptive_strategy/planner_brain.py` | `PlannerBrain`, the only brain: beam-search planner (`plan_state.py`, `planner.py`, `rules.py`, `scout.py`, `scenarios.py`) that chooses every target; subclasses `StrategyCore`. Runs headless: `--brain adaptive_strategy.planner_brain:PlannerBrain`. |
+| `adaptive_strategy/core.py` | `StrategyCore`, the shared execution base (no target choice; `_decide` is `PlannerBrain`'s): `Observation`/`Command` dataclasses, docking / driving / tool-call state machine, flip/vertical-slot tracking for circle zones (own belief of `vertical_slots` per face, mirrors `world.py`'s ground truth without reading it). No ROS imports. |
+| `adaptive_strategy/belief.py` | `StackBelief`: our own occupancy belief (camera sighting > our own pick result > time-decayed prior), decay rate higher for enemy-side stacks; drop-zone fill counts from our own drop results. Bookkeeping only: the target choice lives in `PlannerBrain`. |
 | `adaptive_strategy/opponent_tracker.py` | `OpponentTracker`: clusters lidar hits into one position estimate, smoothed velocity, `age` since the last sighting (use `recent()`, not `visible`: the lidar is slower than the tick). Headless feeds it scans; in ROS it takes `opponent_node`'s estimate (`Observation.opp_est`). |
 | `adaptive_strategy/opponent_node.py` | The single opponent source (sim and robot): `/scan` (or beacon `/opponent/odom` if `use_beacon`) → `/opponent/estimate` (Odometry, stamp = last sighting) for the controller's safety filter and the strategy, `/opponent_marker` for the costmaps. Settings `config/opponent.yaml`. |
 | `adaptive_strategy/strategy_node.py` | ROS2 wrapper - current pose via `map -> base_footprint` TF, sends `NavigateToPose` / `FollowPath` / `/face_tool`; publishes the loaded footprint and `/strategy/belief_objects` for the costmaps. |
@@ -157,7 +158,7 @@ tracks the real box, not just the zone centre.
 
 Run: `ros2 launch table_sim sim.launch.py goal_driver:=false` then
 `ros2 launch adaptive_strategy strategy.launch.py`. Fast iteration without
-ROS: `python3 -m table_sim.headless --brain adaptive_strategy.core:StrategyCore --opponent all --runs 3`.
+ROS: `python3 -m table_sim.headless --brain adaptive_strategy.planner_brain:PlannerBrain --opponent all --runs 3`.
 
 ## Real robot target architecture
 

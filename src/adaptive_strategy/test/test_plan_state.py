@@ -519,3 +519,139 @@ def test_plan_reaches_four_towers():
             s = apply(m, s, a, g)
         assert sum(1 for k in s.zkind if k == TOWER) == 4, [(a[0], m.zone_label[a[1]] if a[0] == 'drop' else a[1:]) for a in acts]
         assert {m.zone_label[i] for i, k in enumerate(s.zkind) if k == TOWER} == {'YC1', 'YC2', 'YC3', 'YC4'}
+
+
+def test_tower_sweep_for_any_load():
+    """A standing load not from P1/P2 (e.g. P6): first tower at an end of the free circles, then the next one
+    along - never YC1 then YC4 (Max, 2026-12-15)."""
+    from adaptive_strategy.planner_brain import PlannerBrain
+    from table_sim import headless
+    w = ts.make_world()
+    with open(os.path.join(ts.CFG, 'sim.yaml')) as fh:
+        sim = yaml.safe_load(fh)
+    params = headless.load_params(os.path.join(HERE, '..', 'config', 'strategy.yaml'))
+    b = PlannerBrain(w.field, 'yellow', params, sim_cfg=sim)
+    m = b.model
+    g = b.guard
+    zi = {m.zone_label[i]: i for i in range(len(m.zones))}
+    ff = m.flip_face
+    lab = {st.label: i for i, st in enumerate(m.stacks)}
+    s0 = m.initial_state()
+    zb, zk = list(s0.zbox), list(s0.zkind)
+    for z in ('Y1', 'Y2', 'Y3', 'Y4'):
+        zb[zi[z]], zk[zi[z]] = 3, WALL
+    faces = tuple(3 if f == ff else 0 for f in range(m.n_faces))
+    vert = tuple(f == ff for f in range(m.n_faces))
+    s = ps_replace(s0, t=30.0, faces=faces, vert=vert, zbox=tuple(zb), zkind=tuple(zk),
+                   dropped=tuple(zi[z] for z in ('Y1', 'Y3', 'Y2', 'Y4')),
+                   picked=(lab['P1'], lab['P2'], lab['P6']), stacks=tuple(0 for _ in s0.stacks),
+                   tsrc=lab['P6'], tlast=-1)
+    assert g(s, ('drop', zi['YC2'], ff)) is False                 # not an end of the free circles
+    assert g(s, ('drop', zi['YC1'], ff)) is not False
+    zb[zi['YC1']] = 1
+    s1 = ps_replace(s, zbox=tuple(zb), dropped=s.dropped + (zi['YC1'],), tlast=zi['YC1'],
+                    faces=tuple(2 if f == ff else 0 for f in range(m.n_faces)))
+    assert g(s1, ('drop', zi['YC4'], ff)) is False                # jumping to the other end
+    assert g(s1, ('drop', zi['YC2'], ff)) is not False            # next along the sweep
+
+
+def _race_model(opp_xy, speed, t=5.0):
+    """Model at time t with a fresh opponent at opp_xy; race_eta filled like PlannerBrain._race_etas."""
+    import math as _m
+    w, m = make()
+    m.scen = None
+    m.opp_now = (t, opp_xy[0], opp_xy[1], 0.0, 0.0)
+    m.race_t0, m.race_horizon = t, 60.0
+    m.race_eta = {}
+    for i in range(len(m.stacks)):
+        if m.stacks[i].steal_zone:
+            continue
+        x, y = m.travel.nodes[m.stack_nodes[i]]
+        d = _m.hypot(opp_xy[0] - x, opp_xy[1] - y)
+        m.race_eta[i] = t + (0.0 if d <= 0.15 else d / speed)
+    return m
+
+
+def _pick_cost(m, label, t=5.0):
+    """(denial bonus, risk cost) of picking stack `label` onto face 1 from the home node at time t."""
+    from adaptive_strategy.plan_state import apply
+    si = next(i for i, st in enumerate(m.stacks) if st.label == label)
+    s0 = ps_replace(m.initial_state(t=t))
+    ns = apply(m, s0, ('pick', si, 1), check_home=False, check_scen=False)
+    return si, ns
+
+
+def test_race_penalty_and_denial():
+    from adaptive_strategy.scenarios import ScenarioSet  # noqa: F401  (denial needs scenarios; checked via fbonus)
+    # opponent standing at P9 (fast or not, ETA 0): the pick of P9 is a lost race
+    w, m = make()
+    p9 = next(i for i, st in enumerate(m.stacks) if st.label == 'P9')
+    x, y = m.travel.nodes[m.stack_nodes[p9]]
+    base = _pick_cost(_race_model((x + 3.0, y + 3.0), 0.3), 'P9')[1]       # opponent far away: no race
+    near = _pick_cost(_race_model((x, y), 1.0), 'P9')[1]
+    assert near is not None and base is not None
+    assert near.risk_cost >= base.risk_cost + 6.0 - 1e-6, (near.risk_cost, base.risk_cost)
+    # slow far opponent: its ETA is much later than ours -> no race cost
+    mm = _race_model((x - 1.0, y), 0.3)                  # 1 m away at 0.3 m/s: ~3.3 s... still below ours?
+    mm.race_eta = {k: v + 30.0 for k, v in mm.race_eta.items()}   # (very slow: arrives long after us)
+    slow = _pick_cost(mm, 'P9')[1]
+    assert slow.risk_cost <= base.risk_cost + 1e-6
+    # denial: fbonus is dropped when we lose the race, kept otherwise
+    w2, m2 = make()
+    class _Sc:  # one scenario: the opponent empties every stack 6 s after our start
+        def __init__(self, n):
+            self.prob, self.take = 1.0, [11.0] * n
+        def pos_at(self, t):
+            return (9.0, 9.0)
+    class _SS:
+        def __init__(self, n):
+            self.scenarios = [_Sc(n)]
+        def p_taken(self, si, t):
+            return 0.0
+    m2.scen = _SS(len(m2.stacks)); m2.deny_w = 2.0
+    m2.opp_now = None
+    m2.race_t0, m2.race_horizon = 5.0, 60.0
+    far = _pick_cost(m2, 'P9')[1]
+    assert far.fbonus[1] > 0, far.fbonus
+    m2.race_eta = {p9: 5.0}                              # opponent already there
+    lost = _pick_cost(m2, 'P9')[1]
+    assert lost.fbonus[1] == 0.0 and lost.risk_cost >= far.risk_cost + 6.0 - 1e-6
+    m2.race_horizon = 1.0                                # beyond the horizon: today's model
+    assert _pick_cost(m2, 'P9')[1].fbonus[1] > 0
+    m2.race_horizon = 60.0
+    m2.scen_exempt = {p9}                                # steal blocker: no cost, still no denial
+    ex = _pick_cost(m2, 'P9')[1]
+    assert ex.fbonus[1] == 0.0 and ex.risk_cost <= far.risk_cost + 1e-6
+    print('race penalty ok')
+
+
+def test_opp_speed_estimator():
+    from adaptive_strategy.opponent_tracker import OppSpeedEstimator, OpponentEstimate
+    e = OppSpeedEstimator(prior=0.6, lo=0.3, hi=1.5)
+    o = OpponentEstimate()
+    o.seen_ever, o.visible, o.sigma = True, True, 0.05
+    o.vx, o.vy = 0.0, 0.05                               # standing still: ignored
+    for _ in range(100):
+        e.update(o, 0.1)
+    assert e.speed == 0.6 and e.n == 0
+    o.vx, o.vy = 1.0, 0.0                                # fast opponent
+    for _ in range(100):
+        e.update(o, 0.1)
+    assert 0.95 < e.speed <= 1.0
+    o.vx = 3.0                                           # absurd sample: clamped
+    for _ in range(300):
+        e.update(o, 0.1)
+    assert e.speed <= 1.5 + 1e-9
+    o.vx = 0.35                                          # slow: relaxes slowly, not below the floor
+    for _ in range(40):
+        e.update(o, 0.1)
+    assert 0.35 < e.speed < 1.5
+    for _ in range(2000):
+        e.update(o, 0.1)
+    assert 0.3 <= e.speed < 0.4
+    o.sigma = 2.0                                        # poor fix: no learning
+    o.vx = 1.2
+    s = e.speed
+    e.update(o, 0.1)
+    assert e.speed == s
+    print('opp speed estimator ok')

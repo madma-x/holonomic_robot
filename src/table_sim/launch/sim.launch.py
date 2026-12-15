@@ -6,7 +6,7 @@
 
 Arguments
   team         yellow | blue                        (our colour)
-  opponent     mirror | greedy | raider | center_first | random | blocker | idle | teleop
+  opponent     mirror | greedy | raider | center_first | random | blocker | idle | teleop | any
   our_robot    cmd_vel (driven by /cmd_vel) | scripted:<behaviour> (to watch a full match)
   goal_driver  true: click "2D Goal Pose" in RViz to move our robot (cmd_vel mode only)
   opponent_teleop  true: spawn an xterm (VNC desktop) running teleop_twist_keyboard
@@ -64,6 +64,7 @@ def _setup(context, *args, **kwargs):
              parameters=[{
                  'team': lc('team'),
                  'opponent': lc('opponent'),
+                 'opponent_seed': int(lc('opponent_seed') or -2),   # '' = sim.yaml opponent.seed
                  'our_robot': our_robot,
                  'real_time_factor': float(lc('rtf')),
                  'auto_start': lc('auto_start').lower() == 'true',
@@ -126,6 +127,8 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('team', default_value='yellow'),
         DeclareLaunchArgument('opponent', default_value='mirror'),
+        DeclareLaunchArgument('opponent_seed', default_value='',
+                              description='-1 random per match, N>=0 replay; empty = sim.yaml opponent.seed'),
         DeclareLaunchArgument('our_robot', default_value='cmd_vel'),
         DeclareLaunchArgument('goal_driver', default_value='true'),
         DeclareLaunchArgument('opponent_teleop', default_value='false'),

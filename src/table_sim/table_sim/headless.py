@@ -29,7 +29,7 @@ import time
 import yaml
 
 from .field import Field
-from .opponents import BEHAVIORS, ScriptedOpponent
+from .opponents import BEHAVIORS, ScriptedOpponent, opponent_kwargs
 from .world import World
 
 
@@ -95,12 +95,15 @@ def _goal_snapshot(brain, cmd):
 
 
 def run_match(field, sim_cfg, team, behavior, brain_spec, params, seed=0, avoid=True,
-              control_dt=0.05, record_every=0.0, verbose=False, sensors=True, hook=None):
+              control_dt=0.05, record_every=0.0, verbose=False, sensors=True, hook=None, randomize=False):
     """`sensors`: feed the brain the sensor node's data (spots, free boxes, events, /robot/load).
     `hook(world, brain)`: called every control tick before the brain step (scripted test events)."""
     world = World(field, sim_cfg, team_us=team, seed=seed)
-    opp = ScriptedOpponent(world, behavior=behavior, avoid_us=avoid, seed=seed,
-                           speed_scale=float(sim_cfg.get('opponent', {}).get('speed_scale', 1.0)))
+    if randomize:   # seeded variation from sim.yaml (order noise, speed range, start delay, 'any')
+        okw = opponent_kwargs(sim_cfg.get('opponent'), seed)
+    else:           # legacy: fully deterministic per seed
+        okw = dict(seed=seed, speed_scale=float(sim_cfg.get('opponent', {}).get('speed_scale', 1.0)))
+    opp = ScriptedOpponent(world, behavior=behavior, avoid_us=avoid, **okw)
     us_script = None
     if brain_spec.startswith('scripted'):
         beh = brain_spec.split(':', 1)[1] if ':' in brain_spec else 'mirror'
@@ -215,7 +218,7 @@ def run_match(field, sim_cfg, team, behavior, brain_spec, params, seed=0, avoid=
         for line in log:
             print('   brain', line)
     them = 'blue' if team == 'yellow' else 'yellow'
-    return {'team': team, 'opponent': behavior, 'seed': seed,
+    return {'team': team, 'opponent': behavior if behavior != 'any' else f'any:{opp.behavior}', 'seed': seed,
             'us': final[team], 'them': final[them], 'world': world,
             'frames': frames, 'brain_log': log}
 
@@ -304,12 +307,15 @@ def main(argv=None):
     ap.add_argument('--field', default=None)
     ap.add_argument('--sim', default=None)
     ap.add_argument('--brain', default='scripted:mirror',
-                    help='scripted:<behaviour> or module:Class (e.g. adaptive_strategy.core:StrategyCore)')
+                    help='scripted:<behaviour> or module:Class (e.g. adaptive_strategy.planner_brain:PlannerBrain)')
     ap.add_argument('--params', default=None, help='strategy yaml (ROS params file ok)')
     ap.add_argument('--team', default='yellow', choices=['yellow', 'blue', 'both'])
     ap.add_argument('--opponent', default='all', help=f"one of {BEHAVIORS} or 'all'")
     ap.add_argument('--runs', type=int, default=3, help='seeds per opponent')
     ap.add_argument('--seed', type=int, default=0, help='first seed')
+    ap.add_argument('--randomize', action='store_true',
+                    help="apply sim.yaml opponent order_noise / speed_scale_range / start_delay_s "
+                         "(seeded per run, still reproducible); allows --opponent any")
     ap.add_argument('--no-avoid', action='store_true', help='opponent does not avoid us')
     ap.add_argument('--video', default=None, help='.mp4/.gif of the last match per opponent')
     ap.add_argument('--speed', type=float, default=2.0, help='video playback speed-up')
@@ -342,6 +348,7 @@ def main(argv=None):
                 want = (bool(args.video or args.png or args.frames)
                         and seed == args.seed + args.runs - 1)
                 res = run_match(field, sim_cfg, team, b, args.brain, params, seed=seed,
+                                randomize=args.randomize,
                                 avoid=not args.no_avoid, record_every=0.1 if want else 0.0,
                                 verbose=args.verbose, sensors=not args.no_sensors)
                 u, th = res['us'], res['them']

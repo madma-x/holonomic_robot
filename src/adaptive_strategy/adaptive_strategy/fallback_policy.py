@@ -1,34 +1,8 @@
-"""Pure decision functions (no ROS, no state): the door fallback and the loose-box filter.
+"""Pure decision functions (no ROS, no state): the loose-box filter.
 
 Owner's rules (2026-11-28). Only sensor / camera data goes in; nothing is invented here.
 """
 import math
-
-TOWERS, DISCARD, SHORT_PILE, KEEP = 'towers', 'discard_then_pick', 'short_pile', 'keep'
-
-
-def door_fallback(n_short, free_towers, discard_ok, stack3_available, any_available, other_faces_boxes):
-    """Face 0 (the door face) holds `n_short` (< 3) boxes. What to do with them?
-
-    1. TOWERS: at least one free circle zone (`free_towers` >= 1; the YC drop-order and flip-in-castle
-       constraints are already applied by the caller). Partial is fine (Max 2026-12-15): the leftover
-       box goes through the fallback again with n_short = 1 on the next re-plan.
-    2. DISCARD: no towers, a discard dock is usable (`discard_ok`: next to a built wall) and a fresh
-       stack of 3 is believed available (`stack3_available`): discard, then pick it for the door.
-    3. SHORT_PILE: a 2-box pile instead of the door, ONLY when no box is believed available
-       anywhere (`any_available`: stacks, steal piles, free boxes) and the other faces are empty.
-    Otherwise KEEP: the existing logic (use the other faces' boxes, pick, or give the door up).
-    """
-    if n_short >= 3 or n_short <= 0:
-        return KEEP
-    if free_towers >= 1:
-        return TOWERS
-    if discard_ok and stack3_available:
-        return DISCARD
-    if not any_available and other_faces_boxes == 0:
-        return SHORT_PILE
-    return KEEP
-
 
 def free_box_worth(detour_m, count, detour_max=0.4, min_count=2, single_detour_max=0.15, nothing_else=False):
     """A loose box (or lying pile) is picked on the way only when the detour is small AND it is worth

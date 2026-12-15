@@ -1,29 +1,5 @@
-"""Door fallback and loose-box filter (pure functions)."""
-from adaptive_strategy.fallback_policy import (DISCARD, KEEP, SHORT_PILE, TOWERS, choose_free_box,
-                                               door_fallback, free_box_worth)
-
-
-def test_towers_first():
-    assert door_fallback(2, 2, True, True, True, 0) == TOWERS
-    assert door_fallback(2, 1, True, True, True, 0) == TOWERS      # partial: one tower now, the leftover box next re-plan
-    assert door_fallback(1, 1, True, True, True, 0) == TOWERS
-
-
-def test_no_tower_stack_available_discards_then_picks():
-    assert door_fallback(2, 0, True, True, True, 0) == DISCARD
-
-
-def test_nothing_available_and_other_faces_empty_is_short_pile():
-    assert door_fallback(2, 0, True, False, False, 0) == SHORT_PILE
-    assert door_fallback(1, 0, False, False, False, 0) == SHORT_PILE      # no discard dock either
-
-
-def test_nothing_available_but_other_face_holds_boxes_is_not_a_pile():
-    assert door_fallback(2, 0, True, False, False, 3) == KEEP
-
-
-def test_no_discard_dock_but_stack_available_is_not_a_pile():
-    assert door_fallback(2, 0, False, True, True, 0) == KEEP
+"""Loose-box filter (pure functions)."""
+from adaptive_strategy.fallback_policy import choose_free_box, free_box_worth
 
 
 def test_free_box_worth():

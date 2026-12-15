@@ -21,13 +21,13 @@ from .planner import door_possible, door_zone_index, plan, plan_robust
 from .scenarios import ScenarioSet
 from .rules import build_guard
 from .scout import Viewpoints
+from .opponent_tracker import OppSpeedEstimator
 
 
 class PlannerBrain(StrategyCore):
     def __init__(self, field, team, params=None, sim_cfg=None):
         p = dict(params or {})
-        # The rule-based brain retries a blocked target forever (1e6 s). The
-        # planner has alternatives, so give up quickly and replan around it.
+        # The planner has alternatives, so give up a stuck target quickly and replan around it.
         p['blocked_timeout_s'] = float(p.get('planner_blocked_timeout_s', 8.0))
         super().__init__(field, team, p)
         self._known_skips = {}          # name -> the `until` of a ban registered by us (anything else is a new skip from core)
@@ -64,6 +64,16 @@ class PlannerBrain(StrategyCore):
         self.model.deny_tau = float(p.get('deny_tau_s', 15.0))
         self.model.castle_w = float(p.get('castle_risk_w', 6.0))
         self.model.contact_w = float(p.get('contact_risk_w', 6.0))
+        self.opp_speed_est = OppSpeedEstimator(float(p.get('opp_speed_prior_mps', 0.6)),
+                                               float(p.get('opp_speed_min_mps', 0.3)),
+                                               float(p.get('opp_speed_max_mps', 1.5)))
+        self.model.opp_speed = self.opp_speed_est.speed
+        self.model.race_margin = float(p.get('race_margin_s', 1.0))
+        self.model.race_cost = float(p.get('race_cost', 6.0))
+        self.model.race_horizon = float(p.get('race_horizon_s', 8.0))
+        self.race_fresh = float(p.get('race_fresh_age_s', 1.5))   # opponent position older than this: no race model
+        self._race_sig = ()
+        self._speed_t = None
         self.model.unseen_cost = float(p.get('steal_unseen_cost', 3.0))
         self.opening_cfg = {k: [x for x in p.get('opening_' + k, [])] for k in ('bottom', 'top')}
         self.opening_default = str(p.get('opening_default', 'bottom'))
@@ -83,6 +93,9 @@ class PlannerBrain(StrategyCore):
         self.replan_late_s = float(p.get('replan_late_s', 2.0))
         self._dock_dwell, self._dock_t = {}, 0.0                # opponent docked at a stack: seconds (_observe)
         self.taken_dwell = float(p.get('taken_dock_dwell_s', 0.6))
+        self.taken_factor = float(p.get('taken_dock_factor', 0.5))         # belief count x this per taken_dwell_s the opponent stays docked
+        self.taken_floor = float(p.get('taken_dock_min_count', 1.0))       # ... but never below this: only a sighting / our pick zeroes it
+        self._dock_steps = {}
         self.steal_prior_t = float(p.get('steal_prior_t_s', 25.0))
         self.steal_prior_boxes = int(p.get('steal_prior_boxes', 3))
         self.steal_recheck_s = float(p.get('steal_recheck_s', 20.0))
@@ -168,6 +181,7 @@ class PlannerBrain(StrategyCore):
         self.take_ban = float(p.get('take_ban_s', 3.0))             # opponent docked at / heading to the stack
         self.take_lift_d = float(p.get('take_lift_m', 0.6))         # ...lifted early: camera sees it full, opponent this far
         self.stuck_ban = [float(x) for x in p.get('stuck_ban_s', [3.0, 6.0, 12.0])]   # stuck with the opponent close: escalates per target
+        self.pick_stuck_ban = float(p.get('pick_stuck_ban_s', 5.0))   # pick stack, stuck with nobody near: try others, then back
         self.drop_stuck_ban = float(p.get('drop_stuck_ban_s', 5.0))   # own drop zone, stuck with nobody near: try others, then back
         self.stuck_opp_d = float(p.get('stuck_opp_near_m', 0.6))    # 'opponent close to us' when stuck
         self.stuck_lift_d = float(p.get('stuck_lift_m', 0.9))       # ...lifted early when it is this far from the target
@@ -189,7 +203,8 @@ class PlannerBrain(StrategyCore):
         self.steal_look_on = bool(p.get('scout_steal_on', True))
         self.steal_look_from = float(p.get('scout_steal_from_s', 20.0))
         self.steal_look_gain = float(p.get('scout_steal_gain', 12.0))        # points a freed steal adds (x 0.5), vs what the detour costs
-        self.steal_look_min = float(p.get('scout_steal_min_time_s', 25.0))   # after the look: steal pick + drop + home
+        self.steal_look_min = float(p.get('scout_steal_min_time_s', 25.0))   # time left needed to start a steal look (whole budget)
+        self.steal_look_after = float(p.get('scout_steal_after_s', 12.0))   # still needed once at the viewpoint (steal + drop)
         self._steal_probe_t = -1e9
         self._look = None
         self._look_tried = {}
@@ -217,11 +232,54 @@ class PlannerBrain(StrategyCore):
             return -1
         return next((i for i, st in enumerate(self.model.zones) if st.label == self._tower_last), -1)
 
+    def _steal_blockers_seen_full(self, obs):
+        """Table stacks seen full within scout_confirm_s while an enemy pile is worth stealing. They block
+        the steal (game rule) until picked, so the scenario model's 'the opponent takes it first' must not
+        stop the plan from picking them (Max, 2026-12-15: else steal guard, planner and steal look
+        deadlocked for 10 s and the robot parked instead of towers + steal for the door)."""
+        b, t = self.belief, obs.t
+        if not any(st.steal_zone and self.field.zone(st.steal_zone).team != self.team and b._count[st.name] >= 0.5
+                   for st in self.model.stacks):
+            return frozenset()
+        return frozenset(i for i, st in enumerate(self.model.stacks)
+                         if not st.steal_zone and b._count[st.name] >= 0.5
+                         and b._last_seen[st.name] > 0 and t - b._last_seen[st.name] <= self.scout_confirm)
+
+    def _race_etas(self, obs, o):
+        """Per table stack: when the (fresh) tracked opponent would be at it, at the learned speed; 0 s if
+        it is already within take_dock_m of the pick spot. Looked up by plan_state._apply (race test)."""
+        m = self.model
+        m.race_t0 = obs.t
+        m.race_eta = {}
+        if m.opp_now is None or not (o.seen_ever and o.age <= self.race_fresh) or m.race_cost <= 0:
+            self._race_sig = ()
+            return
+        v = max(1e-3, m.opp_speed)
+        lost = []
+        for i, st in enumerate(m.stacks):
+            if st.steal_zone or self.belief._count[st.name] < 0.5:
+                continue
+            x, y = m.travel.nodes[m.stack_nodes[i]]
+            d = math.hypot(o.x - x, o.y - y)
+            eta = 0.0 if d <= self.take_dock_d else d / v
+            m.race_eta[i] = obs.t + eta
+            ours = m.tt('cur', m.stack_nodes[i]) + m.pick_overhead * m.pick_factor
+            if eta + m.race_margin <= ours <= m.race_horizon:
+                lost.append((st.label, eta, ours))
+        sig = tuple(l[0] for l in lost)
+        if sig != self._race_sig:
+            self._race_sig = sig
+            if lost:
+                self.debug.say('race (opp %.2f m/s): ' % m.opp_speed + ', '.join(
+                    '%s opp %.1f s vs us %.1f s' % l for l in lost) + f' -> no denial, -{m.race_cost:.0f} pts')
+
     def _plan_state(self, obs):
         m = self.model
+        m.scen_exempt = self._steal_blockers_seen_full(obs)
         m.travel.set_node('cur', self.pose[:2])
         o = self.tracker.opp
         m.opp_now = (obs.t, o.x, o.y, o.vx, o.vy) if (o.seen_ever and o.sigma < 1.0) else None
+        self._race_etas(obs, o)
         m.in_castle['cur'] = self.field.in_castle(self.team, self.pose[0], self.pose[1])
         # camera/pick-based counts only: opponent depletion is the scenarios' job now
         counts, unseen = [], set()
@@ -432,14 +490,18 @@ class PlannerBrain(StrategyCore):
             self._pre = (out, tuple(self.pose[:2]))
 
     def _observe(self, obs):
-        """The opponent docked at ANY stack (not only our target) for taken_dwell_s: count it taken.
+        """The opponent docked at ANY stack (not only our target) for taken_dwell_s: LOWER its belief (never to 0: only seeing it empty does).
         Its position is known all match (beacon), so a stack it emptied while we were elsewhere is no
         longer driven to and found empty (Max: P3 at 31-36 s)."""
         o = self.tracker.opp
+        sdt = 0.0 if self._speed_t is None else min(0.5, max(0.0, obs.t - self._speed_t))
+        self._speed_t = obs.t
+        if obs.active:
+            self.model.opp_speed = self.opp_speed_est.update(o, sdt)
         dt, self._dock_t = min(0.2, max(0.0, obs.t - self._dock_t)), obs.t
         if not (obs.active and o.seen_ever and o.visible and o.sigma < self.take_sigma
                 and math.hypot(o.vx, o.vy) < self.take_dock_v):
-            self._dock_dwell = {}
+            self._dock_dwell, self._dock_steps = {}, {}
             return
         p = np.array([o.x, o.y])
         live = [s for s in self.field.stacks if not s.steal_zone and self.belief._count[s.name] >= 0.5]
@@ -447,19 +509,35 @@ class PlannerBrain(StrategyCore):
             return
         near = min(live, key=lambda s: closest_point_on_poly(p, np.asarray(s.poly))[1])
         if closest_point_on_poly(p, np.asarray(near.poly))[1] > self.take_dock_d:
-            self._dock_dwell = {}
+            self._dock_dwell, self._dock_steps = {}, {}
             return
+        if (self.target_kind == 'pick' and self.target_obj is not None and self.target_obj.name == near.name
+                and self.stage != 'approach'):
+            return          # we are at it too (prepare / verify / final): its dwell says nothing (Max, 2026-12-15)
         d = self._dock_dwell.get(near.name, 0.0) + dt
+        if near.name not in self._dock_dwell:
+            self._dock_steps = {}
         self._dock_dwell = {near.name: d}
-        if d >= self.taken_dwell:
+        steps = int(d / self.taken_dwell) if self.taken_dwell > 0 else 0
+        done = self._dock_steps.get(near.name, 0)
+        if steps > done:
+            # Max (2026-12-15): we do not know the opponent picked it successfully, so the dwell only
+            # LOWERS the belief (more the longer it stays); only a sighting / our own pick zeroes it.
+            # The stack stays "believed there" (steal guard) but uncertain: its last sighting is aged so
+            # the steal / door look goes and checks it.
             b = self.belief
-            b._count[near.name], b._last_seen[near.name], b._fresh[near.name] = 0.0, obs.t, True
+            self._dock_steps[near.name] = steps
+            old = b._count[near.name]
+            b._count[near.name] = max(min(old, self.taken_floor), old * self.taken_factor ** (steps - done))
+            old_seen = b._last_seen[near.name]
+            if old_seen > obs.t - self.steal_recheck_s:
+                b._last_seen[near.name] = min(old_seen, obs.t - self.steal_recheck_s - 0.01)
             si = self.model.stack_idx.get(near.name) if hasattr(self.model, 'stack_idx') else None
             if self.scen is not None and si is not None and si not in self._taken_reported:
                 self.scen.observe_taken(si, obs.t)
                 self._taken_reported.add(si)
-            self.debug.say(f'{near.label}: opponent docked at it {d:.1f} s, counting it taken')
-            self._dock_dwell = {}
+            self.debug.say(f'{near.label}: opponent docked at it {d:.1f} s, belief {old:.1f} -> '
+                           f'{b._count[near.name]:.1f} (uncertain, not seen empty)')
 
     def _decide(self, obs):
         pre, self._pre = self._pre, None
@@ -502,6 +580,13 @@ class PlannerBrain(StrategyCore):
         self.debug.say((f'plan {val:.1f} ({how}): ' if how else f'plan {val:.1f} in {self.plan_ms:.0f} ms: ')
                        + ' '.join(self._fmt(a) for a in acts[:12]))
         m = self.model
+        # table stacks still believed to hold boxes (they block the steal): count, age of the last sighting
+        left = [f'{st.label}={self.belief._count[st.name]:.1f}'
+                + (f'@{obs.t - self.belief._last_seen[st.name]:.0f}s' if self.belief._last_seen[st.name] > 0 else '@never')
+                for st in m.stacks if not st.steal_zone and self.belief._count[st.name] >= 0.5]
+        if left and obs.t > 20.0:
+            self.debug.say('table stacks left: ' + ' '.join(left)
+                           + (f" | exempt {' '.join(m.stacks[i].label for i in sorted(m.scen_exempt))}" if m.scen_exempt else ''))
         self._incumbent = None
         fb = self._loose_box(obs, acts)
         if fb is not None:
@@ -761,7 +846,9 @@ class PlannerBrain(StrategyCore):
         elif (self.belief._last_seen[st.name] > 0 and t - self.belief._last_seen[st.name] <= 0.3
               and self.belief._count[st.name] < 0.5):
             reason = 'camera sees it empty'
-        elif self.stage in ('approach', 'verify') and not st.steal_zone:
+        elif self.stage == 'approach' and not st.steal_zone:
+            # only on the way there: from the approach point on (prepare / verify / final) we are taking it too,
+            # the opponent at it does not make us give up (Max, 2026-12-15)
             why = self._opp_taking(st)
             dt = 0.0 if self._take_t is None else t - self._take_t
             self._take_t = t
@@ -918,8 +1005,10 @@ class PlannerBrain(StrategyCore):
                 self.debug.say(f'{st.label}: stuck with the opponent close, banned {self.stuck_ban[0]:.0f} s')
                 self._register_ban(st.name, self.stuck_ban[0], 'stuck_opp', t, (st.x, st.y))
         else:
-            self._imposs[(st.name, side, self._sig())] = n
-            self.debug.say(f'{st.label}: stuck, nobody near: impossible while what we carry / the piles stay the same')
+            # Same rule as our drop zones (Max, 2026-12-15): a short timed ban so the plan does something else,
+            # then comes back to it - never a ban that lasts until the load / the piles change.
+            self.debug.say(f'{st.label}: stuck, nobody near: banned {self.pick_stuck_ban:.0f} s, then back to it')
+            self._register_ban(st.name, self.pick_stuck_ban, 'stuck_self', t, (st.x, st.y))
 
     def _stuck_drop(self, obs):
         z, t = self.target_obj, obs.t
@@ -1119,7 +1208,9 @@ class PlannerBrain(StrategyCore):
     def _steal_look_time_ok(self, obs):
         m = self.model
         m.travel.set_node('cur', self.pose[:2])
-        return obs.time_left >= self.steal_look_min + self.scout_wait + self.home_margin + m.tt('cur', 'home') * 0.5
+        # scout_steal_min_time_s is the whole budget now (Max, 2026-12-15: 25 s left is enough to go and look);
+        # the viewpoint trip itself is still checked by _start_look
+        return obs.time_left >= self.steal_look_min
 
     def _steal_look_wanted(self, obs):
         """Cheap trigger for _watch_home: a parked / homing robot with time left and uncertain blockers
@@ -1141,7 +1232,7 @@ class PlannerBrain(StrategyCore):
         cand = self._steal_look_targets(obs)
         if not cand:
             return None
-        return self._start_look(obs, s0, acts, guard, cand, self.steal_look_gain, self.steal_look_min, 'steal')
+        return self._start_look(obs, s0, acts, guard, cand, self.steal_look_gain, self.steal_look_after, 'steal')
 
     def _look_done(self, obs, why):
         L = self._look
@@ -1232,7 +1323,7 @@ class PlannerBrain(StrategyCore):
         self._pre, self._pre_done = None, False
         self._spec, self._spec_for, self._replan_due, self._late_for = None, None, False, None
         self._force_search = False
-        self._dock_dwell, self._dock_t = {}, 0.0
+        self._dock_dwell, self._dock_t, self._dock_steps = {}, 0.0, {}
         self._taken_reported = set()
         self._dropped_seen, self._timing, self._timing_n, self._opp_moved = 0, None, 0, 0.0
         self._incumbent, self._current_action, self._pending, self._plan_sig = None, None, None, None

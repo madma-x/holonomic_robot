@@ -1,4 +1,4 @@
-# Tunable weights for StrategyCore. Usable directly with headless.py's
+# Tunable parameters for PlannerBrain / StrategyCore. Usable directly with headless.py's
 # --params flag (it accepts a plain dict or a ROS params file like this one).
 strategy_node:
   ros__parameters:
@@ -11,7 +11,6 @@ strategy_node:
     max_ang_vel: 4.0
     max_ang_acc: 12.0         # matches table_sim robot.max_ang_acc (was the 8 default)
     dock_w_gain: 3.5          # docking stage heading gain, rad/s per rad (was 1.5: slow final turn)
-    go_home_margin_s: 5.0     # safety margin added to the straight-line ETA home
     # Opponent avoidance only applies to the final, direct-controlled pick/
     # drop approach - the coarse Nav2-driven legs already get reactive
     # avoidance from Nav2's costmaps (fed by our tracker via /opponent_marker).
@@ -56,24 +55,7 @@ strategy_node:
     decay_center_per_s: 0.01
     decay_enemy_per_s: 0.02
 
-    # Opponent-reactive stack choice (B2) - parked for now, see pick_sequence
-    # below. Kept so the params still parse if B2 comes back.
-    contested_penalty: 0.7
-    contested_lookahead_s: 1.5
-    contested_radius_m: 0.8
-    contested_confidence_scale_m: 2.0
-
-    handling_time_s: 3.0      # rough pick/drop duration, used in the pick utility score
-    travel_speed_mps: 0.5     # rough average travel speed estimate, used for ETA/utility
-
-    # Never give up on the current pick/drop target - Max: "if not possible
-    # retry infinite." A huge blocked_timeout_s (core.py's stuck-detection in
-    # _goto) means the stuck-abandon/retry-a-different-side path essentially
-    # never fires within a match; the robot just keeps trying the one, due,
-    # strictly-ordered target.
-    blocked_timeout_s: 1000000.0
-
-    # Unlike blocked_timeout_s above, a backout (step back off a pile just
+    # A backout (step back off a pile just
     # dropped) is purely cosmetic, not a strategic target - it must never
     # hang (e.g. on opponent-avoidance zeroing its velocity while the
     # opponent lingers nearby). Bounded, short.
@@ -87,52 +69,11 @@ strategy_node:
     backout_pick_m: 0.0        # no back-out after a pick (Max): straight to the next goal; a centre left in a blocked cell steps out via evacuate (Observation.evac)
     backout_pick_border_m: 0.25   # ...only for stacks whose centre is this close to the border (P1-P4, P7-P10; not P5 / P6)
 
-    # Fixed pick order (Max): try strictly in this order, skipping only a
-    # stack already empty (ground truth from our own pick results/camera -
-    # see belief.py's next_pick). Not reordered by distance, except one
-    # semi-modular case: if the due stack is where the opponent is
-    # currently camped, next_pick swaps to its column-mirror (P7<->P8,
-    # P9<->P10, P1<->P2, P3<->P4) instead of plowing through the opponent
-    # or skipping all the way down to a completely different part of the
-    # order. P5 and P6 (the 2 centre stacks, x=1.5) go first and right next
-    # to each other - clearing both early opens the whole table width for
-    # every leg after, so they're worth more than their place in a plain
-    # nearest-first order would give them.
-    pick_sequence: [P5, P6, P7, P9, P1, P3, P2, P4, P8, P10]
-
-    # Drop-zone fill order Max gave as a full choreography, in own-team-
-    # relative terms (Y3/B3 -> kind rect index 3, YC2/BC2 -> kind circle
-    # index 2) so it applies whichever team we're playing:
-    #
-    #   pick P5, P7, P9 -> drop Y1 -> (flip face0, async/concurrent - see
-    #   core.py's _decide_flip, no explicit step needed) -> drop Y3 ->
-    #   pick P1, P3 (once a face frees up - core.py's mode-interleave) ->
-    #   drop YC1 -> drop YC2 -> drop Y5 (horizontal) -> drop YC3 -> pick
-    #   P2, P4, P6, P8, P10 as faces free up -> Y2 -> Y4 LAST (door finish -
-    #   B6, not implemented yet, so Y4 is currently just a plain horizontal
-    #   drop). YC4 removed from play entirely - see excluded_drop_zones.
-    #   `type` (H/V/D) is informational only - H vs V already falls out of
-    #   each zone's own shape, and D isn't implemented.
-    drop_sequence:
-      - {order: 1, kind: rect,   index: 1, type: H}   # Y1
-      - {order: 2, kind: rect,   index: 3, type: H}   # Y3
-      - {order: 3, kind: circle, index: 1, type: V, pick: P1}   # YC1
-      - {order: 4, kind: circle, index: 2, type: V}   # YC2
-      - {order: 5, kind: circle, index: 3, type: V}   # YC3
-      - {order: 6, kind: rect,   index: 2, type: H}   # Y2
-      - {order: 7, kind: rect,   index: 4, type: H}   # Y4 (wall; its dock is outside the castle)
-      - {order: 8, kind: circle, index: 4, type: V, pick: P2}   # YC4 (needs Y2 + Y4, P2)
-      - {order: 9, kind: rect,   index: 5, type: H}   # Y5 - LAST, from inside the castle
-
     # Door (Max): 2 vertical posts, back out, un-flip the last box, forward,
     # lid = 23 points. Built on the flip face with a full stack of 3.
     # Door: only at Y5. The robot is inside the castle there, so it can flip the
     # last box horizontal for the lid (an un-flip is refused outside the castle).
     door_zone: Y5
-    # Last drop, entered through the castle waist with ONLY its dock face loaded
-    # (corridor needs just ~36 cm: a 32 cm box on one face). Other faces' boxes
-    # are dumped first as +1 extras in already-built zones.
-    final_zone_index: 5
     door_min_time_s: 18.0     # don't start a door with less match time left
     # Loose boxes (sensor free boxes) picked on the way: small detour AND worth it (Max, 2026-11-28)
     free_box_detour_m: 0.4
@@ -140,10 +81,13 @@ strategy_node:
     free_box_single_detour_m: 0.15   # a single box only below this detour
     free_box_max_m: 2.5
 
-    # Search planner (planner_brain.PlannerBrain) - ignored by StrategyCore.
+    # Search planner (planner_brain.PlannerBrain).
     use_scenarios: true
     points_threshold: 50          # plans are ranked first by P(points >= this)...
-    taken_dock_dwell_s: 0.6       # opponent docked at any stack (take_dock_m, below take_dock_speed) this long: taken
+    taken_dock_dwell_s: 0.6       # opponent docked at any stack (take_dock_m, below take_dock_speed) this long: belief goes DOWN (never to 0)
+    taken_dock_factor: 0.5        # belief count x this for every taken_dock_dwell_s it stays docked (3 -> 1.5 -> 0.75 ...)
+    taken_dock_min_count: 1.0     # floor for that: only a sighting / our pick / 'no stack in reach' zeroes a table stack; the stack's last
+                                  # sighting is aged so the steal look (_maybe_look_steal) goes and checks it
     plan_p_ok_enough: 0.8         # ... capped here: plans at least this likely count as equally safe, then expected
                                   # points decide (a certain 57 no longer beats an 80-90% 75)
     opponent_scenarios: {defensive: 0.40, aggressive: 0.15, adaptive: 0.27, blocker: 0.10, idle: 0.08}
@@ -155,6 +99,16 @@ strategy_node:
     opponent_beacon: true         # headless only: the opponent's position is known at all times (ROS: opponent_node use_beacon)
     contact_risk_w: 6.0           # points lost for picking where the opponent is/will be (per stack; 0 = off)
     contact_risk_r_m: 0.9
+    # Race test (we do not know how fast the opponent is): its speed is learned in the match (asymmetric
+    # EMA over clean moving samples, starts at the prior). A pick we reach later than the opponent
+    # (ETA + margin, within the horizon, position fresh) gets no denial bonus and costs race_cost points.
+    opp_speed_prior_mps: 0.6      # opponent speed assumed until it has been seen driving
+    opp_speed_min_mps: 0.3        # clamp of the learned speed
+    opp_speed_max_mps: 1.5
+    race_margin_s: 1.0            # it must be this much faster than us for the race to count as lost
+    race_cost: 6.0                # points lost for a pick we would lose the race for (0 = race test off)
+    race_horizon_s: 8.0           # only picks we arrive at within this many seconds from now
+    race_fresh_age_s: 1.5         # opponent position older than this: no race test
     steal_prior_t_s: 25.0         # from this time an enemy drop-zone pile not looked at lately is assumed to hold boxes
     steal_prior_boxes: 3
     steal_unseen_cost: 3.0        # points charged for going to look at an assumed (unseen) pile
@@ -169,6 +123,9 @@ strategy_node:
     opening_blocked_timeout_s: 2.0  # stuck on the way to an opening stack: give up after this (normal: 8)
     opening_strict: true            # the first picks MUST follow the opening (skipping stacks that are gone)
     opening_side_margin_m: 0.1      # unused since the committed opening (2026-11-10)
+    steal_backout_clear_m: 0.5    # after a steal pick: back out along the dock axis until the centre is this far outside the castle polygon
+    steal_backout_max_m: 1.0      # ...at most this long
+    steal_backout_table_margin_m: 0.12   # ...and not closer than this to the table border
     keepout_from_s: 20.0          # the opponent castle is only forbidden after this match time
     castle_risk_t0_s: 20.0        #   -3 pts if late (smoothstep between t0 and t1)
     castle_risk_t1_s: 45.0
@@ -183,7 +140,7 @@ strategy_node:
     plan_pot_door_w: 1.5          # beam ranking: share of the door's 23 pts credited while it is still possible
     plan_pot_tower_w: 1.0         # ... and of a tower's 6 pts per free circle (door / towers first, Max). Was 0.7; 1.0 = every
                                   # still-buildable tower (YC4 too) counts fully, so plans reaching 4 towers win over 3
-    planner_blocked_timeout_s: 2.5   # give up on a stuck target and replan (the rule brain never does; was 8)
+    planner_blocked_timeout_s: 2.5   # give up on a stuck target and replan (was 8)
     # Pick watchdog: drop a pick target as soon as the opponent is AT that stack or clearly heading
     # there first (tight on purpose: neighbour stacks are 0.5 m apart), or the camera sees it empty.
     take_dock_m: 0.15             # opponent centre within this of the stack footprint (docked: ~0.12) ...
@@ -200,11 +157,12 @@ strategy_node:
     # Ban durations by reason (nothing is extended any more): stuck with the opponent close to us
     # (< stuck_opp_near_m): 3 s, escalating 3 -> 6 -> 12 s for repeated drops of the same zone, lifted early
     # once the opponent is stuck_lift_m from the target. Stuck with nobody near (our own piles / held stacks
-    # in the way): no time ban, the target is 'impossible' until what we carry or the pile set changes.
+    # in the way): pick_stuck_ban_s timed ban, like the drop zones (see below).
     stuck_ban_s: [3.0, 6.0, 12.0]
     # Own drop zones (Max, 2026-12-15): stuck with nobody near -> this short ban (try others, then back);
     # stuck with the opponent close -> no ban, retry (the opponent blocks any path anyway). Picks unchanged.
     drop_stuck_ban_s: 5.0
+    pick_stuck_ban_s: 5.0         # same for a pick stack (was 'impossible until the load changes')
     stuck_opp_near_m: 0.6
     stuck_lift_m: 0.9
     side_ban_s: 3.0               # an approach side with the opponent on its pre-pose is avoided this long (P5/P6 have 2)
@@ -250,9 +208,17 @@ strategy_node:
     scout_wait_s: 2.0             # at the viewpoint: wait this long for fresh camera readings
     scout_door_gain: 15.0         # points a door adds (x P(a covered stack is still full)); compared with what the detour costs the plan
     scout_time_cost: 0.4          # viewpoint choice: #stacks seen - this * straight-line eta (s)
+    # Steal look (Max, 2026-12-15): enemy piles are blocked (game rule) by table stacks only believed full ->
+    # go and look at them. A stack seen full within scout_confirm_s that blocks the steal is exempt from
+    # the scenario 'opponent takes it first' refusal (pick_block_p), so the plan picks it instead of waiting.
+    scout_steal_on: true
+    scout_steal_from_s: 20.0
+    scout_steal_gain: 12.0        # points a freed steal adds (x 0.5), compared with what the detour costs the plan
+    scout_steal_min_time_s: 25.0  # time left needed to start a steal look (whole budget)
+    scout_steal_after_s: 12.0     # still needed once at the viewpoint (steal pick + drop)
 
     # Hard drop constraints (rules as data; the search planner reads these
-    # via rules.build_guard, the rule-based brain follows drop_sequence).
+    # via rules.build_guard).
     drop_rules:
       - {first_drop_in: [Y1, Y2]}
       - {pin_to_flip_face: [P1, P2]}
@@ -266,6 +232,7 @@ strategy_node:
       # Towers swept from an end (Max): P1 load YC1 -> YC2 -> YC3 (right, centre, left box),
       # P2 load YC4 -> YC3 -> YC2 (left, centre, right) - never back over a standing box
       - {tower_start: {P1: YC1, P2: YC4}}   # a standing load from P1 starts at YC1, from P2 at YC4 (else the wrong box drops first)
+      - {tower_sweep: true}   # any other standing load: first tower at an end of the free circles, then the next free one along (Max, 2026-12-15)
       - {zone: YC2, requires_any_dropped: [YC1, YC3]}   # next to a built tower: swept from an end, no gap (Max: YC1 then YC3 before YC2 was seen)
       # YC2 and YC3 only once Y1 and Y3 are built (Max, 2026-12-15): standing YC2/YC3 boxes first left the
       # robot stuck on its way to Y1 for the rest of the match. Waived only when the missing walls no longer
@@ -280,15 +247,6 @@ strategy_node:
       - {stack: P7, requires_picked: [P5]}
       - {stack: P4, requires_picked: [P6]}
       - {stack: P8, requires_picked: [P6]}
-
-    # Zones never to target at all (Max: "remove YC4") - excluded from
-    # best_drop's candidate list entirely, not just deprioritized.
-    excluded_drop_zones: []
-
-    # Circle (V) zones need a flip first (see adaptive_strategy/core.py) -
-    # false restricts best_drop to rect (H) zones only, for testing the new
-    # drop_sequence order on its own before adding the flip mechanism.
-    use_vertical_zones: true
 
     # Nav2 footprint while carrying (Max, test): the robot hexagon + the held boxes (convex hull),
     # published to both costmaps, so the controller's collision check and the opponent avoidance

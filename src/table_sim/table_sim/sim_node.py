@@ -61,7 +61,7 @@ from table_sim_interfaces.msg import CameraDetections
 
 from .field import Field, default_field_file
 from .geometry import transform
-from .opponents import BEHAVIORS, ScriptedOpponent
+from .opponents import ALL_BEHAVIORS, ScriptedOpponent, opponent_kwargs, resolve_seed
 from .world import World
 
 TEAM_RGB = {'yellow': (0.95, 0.75, 0.15), 'blue': (0.25, 0.45, 0.85)}
@@ -101,6 +101,7 @@ class TableSimNode(Node):
         dp('sim_file', '')
         dp('team', 'yellow')                 # our colour
         dp('opponent', '')                   # overrides sim.yaml opponent.behavior
+        dp('opponent_seed', -2)              # -2 = use sim.yaml opponent.seed; -1 = random; >=0 fixed
         dp('opponent_avoid', True)
         dp('our_robot', 'cmd_vel')           # cmd_vel | scripted:<behavior>
         dp('rate', 50.0)
@@ -142,8 +143,12 @@ class TableSimNode(Node):
         self.team = g('team')
         opp_cfg = self.sim_cfg.get('opponent', {}) or {}
         self.opp_behavior = g('opponent') or opp_cfg.get('behavior', 'mirror')
-        if self.opp_behavior not in BEHAVIORS:
-            raise ValueError(f'opponent must be one of {BEHAVIORS}')
+        if self.opp_behavior not in ALL_BEHAVIORS:
+            raise ValueError(f'opponent must be one of {ALL_BEHAVIORS}')
+        seed_p = int(g('opponent_seed'))
+        self.opp_seed_cfg = seed_p if seed_p != -2 else int(opp_cfg.get('seed', -1))
+        self.opp_behavior_cfg = self.opp_behavior
+        self.opp_seed = self.opp_seed_cfg
         self.opp_avoid = bool(g('opponent_avoid'))
         self.our_mode = g('our_robot')
         self.rtf = float(g('real_time_factor'))
@@ -279,12 +284,19 @@ class TableSimNode(Node):
         # should reset, not the global clock.
         prev_time = self.world.time if hasattr(self, 'world') else 0.0
         prev_infinite_time = self.world.infinite_time if hasattr(self, 'world') else False
-        self.world = World(self.field, self.sim_cfg, team_us=self.team,
-                           seed=int((self.sim_cfg.get('opponent') or {}).get('seed', 0)))
+        opp_cfg = self.sim_cfg.get('opponent') or {}
+        self.opp_seed = resolve_seed(self.opp_seed_cfg)   # -1: fresh at every build/reset
+        self.world = World(self.field, self.sim_cfg, team_us=self.team, seed=self.opp_seed)
         self.world.time = prev_time
         self.world.infinite_time = prev_infinite_time
-        speed = float((self.sim_cfg.get('opponent') or {}).get('speed_scale', 1.0))
-        self.opp = ScriptedOpponent(self.world, self.opp_behavior, self.opp_avoid, speed)
+        kw = opponent_kwargs(opp_cfg, self.opp_seed)
+        self.opp = ScriptedOpponent(self.world, self.opp_behavior_cfg, self.opp_avoid, **kw)
+        self.opp_behavior = self.opp.behavior              # 'any' resolved
+        self.get_logger().info(
+            f'opponent: behavior={self.opp_behavior} (cfg {self.opp_behavior_cfg}) '
+            f'opp_seed={self.opp_seed} speed_scale={kw["speed_scale"]:.2f} '
+            f'start_delay={kw["start_delay"]:.2f}s order_noise={kw["order_noise"]} '
+            f'(replay: opponent_seed:={self.opp_seed})')
         self.us_script = None
         if self.our_mode.startswith('scripted'):
             beh = self.our_mode.split(':', 1)[1] if ':' in self.our_mode else 'mirror'
@@ -636,6 +648,7 @@ class TableSimNode(Node):
              'infinite_time': w.infinite_time,
              'started': w.match_t0 is not None, 'running': w.running, 'finished': w.finished,
              'team': self.team, 'score': sc, 'robots': robots,
+             'opp_seed': self.opp_seed, 'opp_behavior': self.opp_behavior,
              'stacks': {f.label(k): v for k, v in w.stacks.items()},
              'zones': {f.label(k): v for k, v in w.zones.items()},
              'zone_capacities': {f.label(k): f.zone(k).capacity for k in w.zones},

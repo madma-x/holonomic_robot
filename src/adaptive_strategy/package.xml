@@ -9,6 +9,7 @@
 
   <buildtool_depend>ament_python</buildtool_depend>
 
+  <exec_depend>action_msgs</exec_depend>
   <exec_depend>rclpy</exec_depend>
   <exec_depend>table_sim</exec_depend>
   <exec_depend>table_sim_interfaces</exec_depend>

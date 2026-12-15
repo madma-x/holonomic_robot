@@ -102,6 +102,21 @@ controller_server:
       docking_enabled: true
       docking_distance: 0.3
       docking_lookback_dist: 0.4
+      # Docking with the opponent BEYOND the goal along the approach axis (other
+      # side of a centre stack P5/P6): inside docking_distance, candidates that do
+      # not pass the goal are only rejected within dock_opp_radius_m of its centre
+      # (instead of opponent_radius_m + clearance), no proximity speed cap/caution.
+      dock_opp_behind_enabled: true
+      dock_opp_behind_min_m: 0.08
+      dock_opp_lateral_max_m: 0.30
+      dock_opp_radius_m: 0.12
+      # The stack is between us and that opponent: its centre cannot be nearer than
+      # this to our goal along the approach axis (physical: 2 inradii + stack), so its
+      # predicted position is never extrapolated through the goal plane to our side.
+      dock_opp_min_along_m: 0.30
+      # Docking stage on a straight plan (strategy FollowPath dock line): the safety
+      # filter only brakes / backs off along the line, no sideways escape candidates.
+      dock_hold_line: true
       k_lateral: 2.5
       output_rotate_deg: 0.0
       output_invert_x: false
