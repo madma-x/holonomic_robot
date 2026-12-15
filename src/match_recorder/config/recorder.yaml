@@ -1,0 +1,15 @@
+match_recorder:
+  ros__parameters:
+    root_dir: "~/matches"
+    team: "auto"                 # auto = game_state_manager's team_color
+    scenario: ""                 # tag added to the folder name, e.g. door_y5
+
+    task_deadline_s: 85.0        # the strategy's tasks end here
+    match_total_s: 100.0         # recording continues through the end of the match
+    tail_s: 3.0                  # and this long after it
+    max_recording_s: 900.0       # a robot left armed cannot fill the disk
+
+    min_free_gb: 2.0             # below this: rotate old matches, then warn
+    abort_free_gb: 0.2           # below this: no bag, to protect the robot
+    keep_matches: 20             # the newest real matches are never rotated
+    max_bag_duration_s: 10       # short splits limit what a power cut can lose

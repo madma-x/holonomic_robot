@@ -1,0 +1,14 @@
+# Face 1 picks the edge stack P1 (x 0.75, y 1.945) and builds a wall on Y1.
+# Start in the start zone. Put a 3-box stack on P1 first.
+name: pick_side_P1
+team: yellow
+repeat: 1
+steps:
+  - pause: "3-box stack on P1, robot in the start zone"
+  - goto: {pick: P1, face: 1}
+  - action: {name: pick_side, args: {face: face1}}
+  - drive: {forward: -0.15, face: 1}        # back away from the edge
+  - goto: {dock: Y1, face: 1}
+  - action: {name: drop_side, args: {face: face1}}
+  - drive: {forward: -0.15, face: 1}
+  - goto: {start: true}

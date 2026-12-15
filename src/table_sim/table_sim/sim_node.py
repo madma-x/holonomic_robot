@@ -55,6 +55,7 @@ from std_srvs.srv import SetBool, Trigger
 from tf2_ros import TransformBroadcaster
 from visualization_msgs.msg import Marker, MarkerArray
 
+from robot_hw_interfaces.msg import FreeBox, FreeBoxArray, SensorEvent, SpotState, SpotStateArray
 from table_sim_interfaces.action import FaceTool
 from table_sim_interfaces.msg import CameraDetections
 
@@ -177,6 +178,11 @@ class TableSimNode(Node):
         self.pub_joints = self.create_publisher(JointState, '/joint_states', 10)
         self.pub_opp_odom = self.create_publisher(Odometry, '/opponent/odom', 10)
         self.pub_markers = self.create_publisher(MarkerArray, '/sim/markers', 10)
+        # What the robot's sensor node / face_tool_node publish, built from ground truth (Phase C)
+        self.pub_spots = self.create_publisher(SpotStateArray, '/sensors/spots', 10)
+        self.pub_free = self.create_publisher(FreeBoxArray, '/sensors/free_boxes', 10)
+        self.pub_sens_ev = self.create_publisher(SensorEvent, '/sensors/events', 10)
+        self.pub_load = self.create_publisher(String, '/robot/load', latched)
         self.pub_table = self.create_publisher(MarkerArray, '/sim/table', latched)
         self.pub_custom_objects = self.create_publisher(MarkerArray, '/custom_objects', latched)
         # /opponent_marker (Nav2 costmaps) comes from opponent_node, like on the robot.
@@ -247,6 +253,8 @@ class TableSimNode(Node):
 
         self._next_scan = 0.0
         self._next_camera = 0.0
+        self._next_sens_check = self._next_sens_pub = 0.0
+        self._sens_sig = None
         self._next_markers = 0.0
         self._next_table = 0.0
         # The tick runs in its own thread on a fixed wall-clock schedule,
@@ -282,6 +290,7 @@ class TableSimNode(Node):
             beh = self.our_mode.split(':', 1)[1] if ':' in self.our_mode else 'mirror'
             self.us_script = ScriptedOpponent(self.world, beh, True, 1.0, name='us')
         self.t_built = self.world.time
+        self._pub_ev_n = 0
 
     # ---------------------------------------------------------- callbacks
     def _on_cmd(self, msg: Twist):
@@ -317,6 +326,8 @@ class TableSimNode(Node):
         with self.lock:
             self._build_world()
             self._next_scan = self._next_camera = self._next_markers = self._next_table = 0.0
+            self._next_sens_check = self._next_sens_pub = 0.0
+            self._sens_sig = None
             self._pick_target_us = None
             self._pick_target_set_t = None
             self._pick_target_acting = False
@@ -465,6 +476,9 @@ class TableSimNode(Node):
         if now >= self._next_camera:
             self._next_camera = now + 1.0 / float(self.sim_cfg.get('camera', {}).get('rate', 15.0))
             self._publish_camera()
+        if now >= self._next_sens_check:
+            self._next_sens_check = now + 0.1
+            self._publish_sensors(stamp, now)
         if now >= self._next_markers:
             self._next_markers = now + 0.1
             self._publish_markers(stamp)
@@ -557,6 +571,38 @@ class TableSimNode(Node):
         m.names = list(view.keys())
         m.counts = [int(view[n]) for n in m.names]
         self.pub_camera.publish(m)
+
+    def _publish_sensors(self, stamp, now):
+        """/sensors/spots, /sensors/free_boxes, /sensors/events and /robot/load: on change, else 2 Hz."""
+        with self.lock:
+            w = self.world
+            spots, free, load = w.spot_states(), w.free_boxes('us'), w.load_state('us')
+            events = [e for e in w.sensor_events if e['n'] > self._pub_ev_n]
+            if events:
+                self._pub_ev_n = events[-1]['n']
+        sig = (tuple((s['state'], s['reappeared']) for s in spots),
+               tuple((b['id'], b['state'], round(b['x'], 2), round(b['y'], 2)) for b in free),
+               json.dumps(load, sort_keys=True))
+        if sig != self._sens_sig or now >= self._next_sens_pub:
+            self._sens_sig, self._next_sens_pub = sig, now + 0.5
+            m = SpotStateArray()
+            m.header.stamp = stamp
+            for s_ in spots:
+                m.spots.append(SpotState(index=s_['index'], name=s_['name'], label=s_['label'], state=s_['state'],
+                                         reappeared=s_['reappeared'], x=s_['x'], y=s_['y'], yaw=s_['yaw'],
+                                         age_s=s_['age_s']))
+            self.pub_spots.publish(m)
+            f = FreeBoxArray()
+            f.header.stamp = stamp
+            for b in free:
+                f.boxes.append(FreeBox(id=b['id'], in_opponent_zone=b['in_opponent_zone'], state=b['state'],
+                                       x=b['x'], y=b['y'], yaw=b['yaw'], age_s=b['age_s']))
+            self.pub_free.publish(f)
+            self.pub_load.publish(String(data=json.dumps(load)))
+        for e in events:
+            ev = SensorEvent(event=e['event'], arg=e['arg'], seq=e['seq'])
+            ev.header.stamp = stamp
+            self.pub_sens_ev.publish(ev)
 
     def _publish_game(self):
         w, f = self.world, self.field

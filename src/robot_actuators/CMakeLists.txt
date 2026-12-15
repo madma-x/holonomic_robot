@@ -8,19 +8,24 @@ endif()
 find_package(ament_cmake REQUIRED)
 find_package(ament_cmake_python REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
+find_package(builtin_interfaces REQUIRED)
 
 ament_python_install_package(runtime_actuators)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
-  "msg/ActuatorStep.msg"
+  "msg/ActuatorEvent.msg"
   "action/MoveServo.action"
   "action/ControlPump.action"
-  "action/ControlGripper.action"
-  "action/ExecuteSequence.action"
+  "action/RunAction.action"
+  "srv/SelfTest.srv"
+  DEPENDENCIES builtin_interfaces
 )
 
 install(PROGRAMS
-  scripts/actuator_sequencer.py
+  scripts/actuator_check.py
+  scripts/actuator_jog.py
+  scripts/action_run.py
+  scripts/action_engine_node.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

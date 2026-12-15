@@ -16,6 +16,14 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/PwmServoCommand.msg"
   "msg/ServoCommand.msg"
   "msg/ServoState.msg"
+  "msg/SensorStatus.msg"
+  "msg/SensorObstacle.msg"
+  "msg/SensorObstacleArray.msg"
+  "msg/SpotState.msg"
+  "msg/SpotStateArray.msg"
+  "msg/FreeBox.msg"
+  "msg/FreeBoxArray.msg"
+  "msg/SensorEvent.msg"
   DEPENDENCIES std_msgs
 )
 

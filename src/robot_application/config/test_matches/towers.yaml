@@ -1,0 +1,25 @@
+# Face 0: pick P6, flip inside the castle, one vertical box in YC3, YC2 and
+# YC4, then flip back on the way home. YC4 sits next to P2, so P2 must be
+# empty (in a match it is picked before YC4 is used).
+name: towers
+team: yellow
+steps:
+  - pause: "3-box stack on P6, P2 removed, robot in the start zone"
+  - goto: {pick: P6, face: 0, approach: "-x", stop_at_pre: true}
+  - action: prepare_pick_pump       # arms up and out at the approach point
+  - goto: {pick: P6, face: 0, approach: "-x", pre_dist: 0}   # straight in, the arms slide on the pile
+  - action: pick_pump
+  - drive: {forward: -0.20, face: 0}
+  - action: retract_arms
+  - action: flip
+  - goto: {dock: YC3, face: 0}
+  - action: {name: drop_vertical, args: {slot: 1}}
+  - drive: {forward: -0.15, face: 0}
+  - goto: {dock: YC2, face: 0}
+  - action: {name: drop_vertical, args: {slot: 2}}
+  - drive: {forward: -0.15, face: 0}
+  - goto: {dock: YC4, face: 0, pre_dist: 0.06}   # close to the table edge
+  - action: {name: drop_vertical_last, args: {slot: 3}}
+  - drive: {lateral: -0.15, face: 0}        # sideways, away from the box (backing out hits the edge)
+  - action: flip_back                       # may run while driving once clear of the box
+  - goto: {start: true}

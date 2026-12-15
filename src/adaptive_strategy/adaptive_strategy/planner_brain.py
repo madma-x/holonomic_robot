@@ -133,7 +133,17 @@ class PlannerBrain(StrategyCore):
                 if sz and self.field.zone(sz).team != self.team:
                     if any(c > 0 for i, c in enumerate(st.stacks) if not _m.stacks[i].steal_zone):
                         return False
+            # a short flat load (< 3) from the door face is no pile instead of the door while boxes are
+            # still to be had (a stack of 3 anywhere, boxes on another face): towers / discard first
+            # (Max, 2026-11-28); late in the match the door is out of reach anyway
+            if (a[0] == 'drop' and a[2] == _m.flip_face and not st.vert[a[2]] and 0 < st.faces[a[2]] < _m.capacity
+                    and _m.zones[a[1]].shape == 'rect' and st.zbox[a[1]] == 0 and not st.door_used and st.door_zone < 0
+                    and _m.duration - st.t > self.short_pile_late
+                    and (any(c >= _m.capacity for c in st.stacks)
+                         or any(n > 0 for g, n in enumerate(st.faces) if g != a[2]))):
+                return False
             return _b(st, a)
+        self.short_pile_late = float(p.get('short_pile_late_s', 20.0))
         self.guard = guard
         self.threshold = float(p.get('points_threshold', 50.0))
         # P(points >= threshold) at or above this counts as safe enough: those plans are then ranked by
@@ -475,6 +485,10 @@ class PlannerBrain(StrategyCore):
                        + ' '.join(self._fmt(a) for a in acts[:12]))
         m = self.model
         self._incumbent = None
+        fb = self._loose_box(obs, acts)
+        if fb is not None:
+            self._current_action, self._forced_face, self._discard = None, None, False
+            return 'pick', fb
         look = self._maybe_look(obs, s0, acts, guard)
         if look is not None:
             self._incumbent = list(acts)
@@ -535,6 +549,16 @@ class PlannerBrain(StrategyCore):
             self._drop_face = a[2]
             return 'drop', zone
         return 'home', None
+
+    def _loose_box(self, obs, acts):
+        """Loose boxes (sensor free boxes) on the way to the plan's next target: small detour and worth it."""
+        a = next((b for b in acts if b[0] in ('pick', 'drop', 'discard')), None)
+        if a is None or not obs.active or obs.time_left < 25.0:
+            return None
+        m = self.model
+        nxt = m.stacks[a[1]] if a[0] == 'pick' else m.zones[a[1]]
+        skip = {n for n, until in self._skip_until.items() if until > obs.t}
+        return self._free_box_on_the_way(obs.t, skip, nxt)
 
     def _order_towers(self, s0, acts, guard):
         """A run of consecutive tower drops (YC...) at the head of the plan, re-sorted into the

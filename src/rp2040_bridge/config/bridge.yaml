@@ -1,0 +1,20 @@
+# rp2040_bridge settings. Pump ids and PWM channels come from
+# robot_actuators/config/actuators.yaml; this file gives their hardware side.
+# PIN MAPPING IS A DUMMY VALUE until the board is wired.
+
+pump_pins:            # pump id: [MCP23017 port (0 = A, 1 = B), pin 0-7]
+  1: [0, 0]
+  2: [0, 1]
+  3: [0, 2]
+pwm_pulse_us:         # PCA9685 channel: [pulse at 0 deg, pulse at 180 deg] in us
+  0: [500, 2500]
+  1: [500, 2500]
+
+cord_pin: 28              # RP2040 GPIO, pull-up
+cord_pulled_level: 1      # pin level when the cord is pulled (gpio_latte: 0 -> 1)
+cord_debounce_ms: 50
+start_lockout_s: 1.5      # ignore cord pulls this long after a match start request
+match_total_s: 100.0      # firmware cuts all pumps this long after the cord is pulled
+heartbeat_s: 0.1
+link_timeout_s: 0.5       # no STATUS for this long = link lost
+safety_publish_hz: 20

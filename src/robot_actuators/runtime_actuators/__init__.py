@@ -1,1 +1,1 @@
-"""Runtime nodes for the robot_actuators ROS package."""
+"""Actuator config, mock drivers, action engine and tools of the robot_actuators package."""

@@ -20,7 +20,6 @@ find_package(rclcpp REQUIRED)
 find_package(rclcpp_lifecycle REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
-find_package(aruco_interfaces REQUIRED)
 find_package(nav2_core REQUIRED)
 find_package(nav2_costmap_2d REQUIRED)
 find_package(pluginlib REQUIRED)
@@ -52,19 +51,6 @@ ament_target_dependencies(motion_controller_nav2_plugin
 
 pluginlib_export_plugin_description_file(nav2_core plugin.xml)
 
-# Integrated motion controller executable
-add_executable(motion_controller_node src/motion_controller_node.cpp)
-ament_target_dependencies(motion_controller_node
-  rclcpp
-  geometry_msgs
-  nav_msgs
-  aruco_interfaces
-)
-
-install(TARGETS motion_controller_node
-  DESTINATION lib/${PROJECT_NAME}
-)
-
 install(TARGETS motion_controller_nav2_plugin
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
@@ -76,10 +62,6 @@ install(DIRECTORY include/
 )
 
 install(FILES plugin.xml
-  DESTINATION share/${PROJECT_NAME}
-)
-
-install(DIRECTORY config launch
   DESTINATION share/${PROJECT_NAME}
 )
 

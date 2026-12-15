@@ -1,0 +1,13 @@
+# Check actuators (GUI button): one short test per actuator, refused during a match.
+string[] actuators        # empty = all actuators of actuators.yaml
+---
+bool success              # every actuator passed
+string message            # summary, or why the test was refused
+string[] names
+string[] drivers          # feetech | pwm | pump
+bool[] ok
+string[] details
+float32[] position_deg    # NaN when not measured
+float32[] current_ma
+float32[] temperature_c
+float32[] voltage_v

@@ -1,0 +1,17 @@
+# Face 0 picks the centre stack P5 from the yellow side (the wall is just
+# behind it) and builds a wall on Y2.
+name: pick_pump_P5
+team: yellow
+steps:
+  - pause: "3-box stack on P5, robot in the start zone"
+  - goto: {pick: P5, face: 0, approach: "-x", stop_at_pre: true}
+  - action: prepare_pick_pump       # arms up and out at the approach point
+  - goto: {pick: P5, face: 0, approach: "-x", pre_dist: 0}   # straight in, the arms slide on the pile
+  - action: pick_pump
+  - drive: {forward: -0.15, face: 0}
+  - action: retract_arms
+  - goto: {dock: Y2, face: 0}
+  - action: drop_pump
+  - drive: {forward: -0.15, face: 0}
+  - action: reset
+  - goto: {start: true}

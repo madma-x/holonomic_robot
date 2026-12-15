@@ -1,0 +1,216 @@
+# Actuator actions, built from the actuators and poses in actuators.yaml.
+# Check after any edit: ros2 run robot_actuators actuator_check.py
+#
+# Steps:
+#   move:       {actuator: name, pose: pose_name}
+#   pump:       {actuator: name, enable: true|false}   (waits for the pump settle time)
+#   wait:       seconds
+#   parallel:   [steps]      (all at once, they cannot share an actuator)
+#   call:       action_name  or {action: name, args: {arg: value}}
+#   event:      name         (tells the strategy something, e.g. it may leave)
+#   wait_event: {name: event, timeout_s: seconds}
+#   check:      {actuators: [names], at_setpoint: bool, min_current: bool, hold_s: seconds}
+#
+# on_fail: the cleanup action, or `none` to keep the current state (explicit on purpose).
+#          It runs on failure or cancel, and can only use actuators of the action itself.
+# best_effort: true = a failed parallel branch does not stop the other branches.
+#          A sequence always stops at its failure, because later steps may rely on it.
+# Golden egg, ball launcher and post_match are added once their actuators are defined.
+
+actions:
+  # ---------- pick ----------
+  prepare_pick_pump:
+    description: "Face 0, at the approach point: elevator 2 to max and both arms to press (pump elevator already at pick height)"
+    steps:
+      - parallel:
+          - move: {actuator: face0.elevator2, pose: max}
+          - move: {actuator: face0.door_arm_left, pose: press}
+          - move: {actuator: face0.door_arm_right, pose: press}
+      - event: ready_to_dock
+    on_fail: retract_arms
+
+  pick_pump:
+    description: "Face 0, docked with the arms on the pile: pumps on (the elevator stays at pick height)"
+    steps:
+      - parallel:
+          - pump: {actuator: face0.pump1, enable: true}
+          - pump: {actuator: face0.pump2, enable: true}
+          - pump: {actuator: face0.pump3, enable: true}
+      - event: clear_to_move
+    on_fail: release_pumps
+
+  retract_arms:
+    description: "Face 0: arms to stow, then elevator 2 to stow (during the back-out)"
+    steps:
+      - parallel:
+          - move: {actuator: face0.door_arm_left, pose: stow}
+          - move: {actuator: face0.door_arm_right, pose: stow}
+      - move: {actuator: face0.elevator2, pose: stow}
+    on_fail: none
+
+  pick_side:
+    description: "Faces 1 and 2: grabbed = setpoint reached and minimum current"
+    args: {face: [face1, face2]}
+    steps:
+      - parallel:
+          - move: {actuator: "{face}.grip_a", pose: grip}
+          - move: {actuator: "{face}.grip_b", pose: grip}
+      - check:
+          actuators: ["{face}.grip_a", "{face}.grip_b"]
+          at_setpoint: true
+          min_current: true
+          hold_s: 0.05
+      - event: clear_to_move
+    on_fail: stow_side
+
+  # ---------- drop ----------
+  drop_pump:
+    description: "Face 0: put the horizontal stack down"
+    steps:
+      - move: {actuator: face0.elevator, pose: drop}
+      - call: release_pumps
+      - move: {actuator: face0.elevator, pose: pick}
+      - event: clear_to_move
+    on_fail: none
+
+  drop_vertical:
+    description: "Face 0: put one vertical box down, others remain, back to vertical carry"
+    args: {slot: [1, 2, 3]}
+    steps:
+      - move: {actuator: face0.elevator, pose: vertical_drop}
+      - pump: {actuator: "face0.pump{slot}", enable: false}
+      - move: {actuator: face0.elevator, pose: vertical_carry}
+      - event: clear_to_move
+    on_fail: none
+
+  drop_vertical_last:
+    description: "Face 0: put the last vertical box down. Run flip_back after leaving it"
+    args: {slot: [1, 2, 3]}
+    steps:
+      - move: {actuator: face0.elevator, pose: vertical_drop}
+      - pump: {actuator: "face0.pump{slot}", enable: false}
+      - move: {actuator: face0.elevator, pose: flip_clear}
+      - event: clear_to_move
+    on_fail: none
+
+  drop_side:
+    description: "Faces 1 and 2: release the stack, grippers go to stow"
+    args: {face: [face1, face2]}
+    steps:
+      - call: {action: stow_side, args: {face: "{face}"}}
+      - event: clear_to_move
+    on_fail: none
+
+  # ---------- flip ----------
+  flip:
+    description: "Face 0: elevator clear, rotate to vertical, elevator to vertical carry"
+    steps:
+      - move: {actuator: face0.elevator, pose: flip_clear}
+      - move: {actuator: face0.flipper, pose: vertical}
+      - move: {actuator: face0.elevator, pose: vertical_carry}
+    on_fail: none
+
+  flip_back:
+    description: "Face 0: elevator clear, rotate back to the horizontal setup"
+    steps:
+      - move: {actuator: face0.elevator, pose: flip_clear}
+      - move: {actuator: face0.flipper, pose: horizontal}
+      - move: {actuator: face0.elevator, pose: pick}
+    on_fail: none
+
+  # ---------- door: the strategy drives between these three stages ----------
+  drop_posts:
+    description: "Door posts: lower, release boxes 1 and 2 (pumps 1+2), back to vertical carry"
+    steps:
+      - move: {actuator: face0.elevator, pose: vertical_drop}
+      - parallel:
+          - pump: {actuator: face0.pump1, enable: false}
+          - pump: {actuator: face0.pump2, enable: false}
+      - move: {actuator: face0.elevator, pose: vertical_carry}
+      - event: clear_to_move
+    on_fail: none
+
+  door_lid_start:
+    description: "Door steps 4-6: arms out, third box released, elevator 2 up"
+    steps:
+      - parallel:
+          - move: {actuator: face0.door_arm_left, pose: out}
+          - move: {actuator: face0.door_arm_right, pose: out}
+      - pump: {actuator: face0.pump3, enable: false}
+      - move: {actuator: face0.elevator2, pose: up}
+      - event: door_ready_to_drive
+    on_fail: none
+
+  door_a:
+    description: "Door steps 1-6 in one go (the /face_tool server runs the parts separately)"
+    steps:
+      - call: flip
+      - call: drop_posts
+      - call: flip_back
+      - call: door_lid_start
+    on_fail: none
+
+  door_b:
+    description: "Door step 8, after the forward and lateral drive: elevator 2 down"
+    steps:
+      - move: {actuator: face0.elevator2, pose: down}
+      - event: door_ready_to_back_out
+    on_fail: none
+
+  door_c:
+    description: "Door step 10, after the back-out: small arms back in"
+    steps:
+      - parallel:
+          - move: {actuator: face0.door_arm_left, pose: stow}
+          - move: {actuator: face0.door_arm_right, pose: stow}
+    on_fail: none
+
+  # ---------- utilities ----------
+  release_pumps:
+    description: "All three pumps off"
+    steps:
+      - parallel:
+          - pump: {actuator: face0.pump1, enable: false}
+          - pump: {actuator: face0.pump2, enable: false}
+          - pump: {actuator: face0.pump3, enable: false}
+    on_fail: none
+
+  stow_side:
+    description: "Both grippers of a side face to stow, their position when empty"
+    args: {face: [face1, face2]}
+    steps:
+      - parallel:
+          - move: {actuator: "{face}.grip_a", pose: stow}
+          - move: {actuator: "{face}.grip_b", pose: stow}
+    on_fail: none
+
+  release_all:
+    description: "End of match: all pumps off, all grippers to stow"
+    best_effort: true
+    steps:
+      - parallel:
+          - call: release_pumps
+          - call: {action: stow_side, args: {face: face1}}
+          - call: {action: stow_side, args: {face: face2}}
+    on_fail: none
+
+  stow_face0:
+    description: "Face 0 mechanism to stow, in a collision-safe order"
+    steps:
+      - move: {actuator: face0.elevator2, pose: stow}
+      - parallel:
+          - move: {actuator: face0.door_arm_left, pose: stow}
+          - move: {actuator: face0.door_arm_right, pose: stow}
+      - move: {actuator: face0.elevator, pose: flip_clear}
+      - move: {actuator: face0.flipper, pose: stow}
+      - move: {actuator: face0.elevator, pose: stow}      # = pick height
+    on_fail: none
+
+  reset:
+    description: "All actuators to stow. Also runs after reinit when safety is removed"
+    best_effort: true
+    steps:
+      - parallel:
+          - call: release_all
+          - call: stow_face0
+    on_fail: none

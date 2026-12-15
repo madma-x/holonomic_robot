@@ -11,24 +11,22 @@ robot_gui:
     game_stop_service: "/game/stop_match"
     game_reset_pose_service: "/game/reset_pose"
     game_state_manager_node_name: "/game_state_manager"
-    planner_start_service: "/planner/start"
-    planner_stop_service: "/planner/stop"
-    planner_replan_service: "/planner/replan"
     initial_pose_topic: "/initialpose"
     initial_pose_frame: "map"
     initial_pose_x: 0.2
     initial_pose_y: 0.2
     initial_pose_yaw: 0.0
     reset_odom_topic: "/reset_odom"
+    self_test_service: "/actuators/self_test"
 
     topic_time_remaining: "/game/time_remaining"
     topic_score: "/game/score"
     topic_phase: "/game/phase"
     topic_match_active: "/game/match_active"
     topic_match_ready: "/game/match_ready"
-    topic_current_task: "/planner/current_task"
-    topic_queue_size: "/planner/queue_size"
-    topic_mission_status: "/mission_executor/mission_status"
+    topic_strategy_status: "/strategy/status"
+    topic_recorder_status: "/match_recorder/status"
+    topic_actuator_events: "/actuators/events"
     topic_safety_state: "/safety_state"
     topic_servo_state: "/servo_state"
     topic_pump_state: "/pump_state"

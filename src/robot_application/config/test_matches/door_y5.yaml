@@ -1,0 +1,20 @@
+# The door on Y5 with face 0. Step 7's drive offsets are placeholders:
+# measure them on the half table, then copy them to the field config.
+name: door_y5
+team: yellow
+steps:
+  - pause: "3-box stack on P6, robot in the start zone"
+  - goto: {pick: P6, face: 0, approach: "-x", stop_at_pre: true}
+  - action: prepare_pick_pump       # arms up and out at the approach point
+  - goto: {pick: P6, face: 0, approach: "-x", pre_dist: 0}   # straight in, the arms slide on the pile
+  - action: pick_pump
+  - drive: {forward: -0.20, face: 0}
+  - action: retract_arms
+  - goto: {dock: Y5, face: 0}
+  - action: door_a                          # door steps 1-6
+  - drive: {forward: 0.03, lateral: 0.02, face: 0}   # step 7 (placeholder offsets)
+  - action: door_b                          # step 8
+  - drive: {forward: -0.15, face: 0}        # step 9
+  - action: door_c                          # step 10
+  - action: reset
+  - goto: {start: true}

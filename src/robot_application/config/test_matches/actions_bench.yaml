@@ -1,0 +1,24 @@
+# Every game action in a row, robot standing still (no driving). Bench check
+# and reliability run: `test_match.py actions_bench --repeat 20`.
+# A side-face pick succeeds only with a stack held in front of that face:
+# without one it reports `empty`, so these steps expect that by default.
+# With boxes: change `expect` to succeeded.
+name: actions_bench
+team: yellow
+match: false
+stop_on_fail: false
+steps:
+  - action: reset
+  - action: {name: pick_side, args: {face: face1}, expect: {outcome: failed, reason: empty}}
+  - action: {name: pick_side, args: {face: face2}, expect: {outcome: failed, reason: empty}}
+  - action: pick_pump
+  - action: flip
+  - action: {name: drop_vertical, args: {slot: 1}}
+  - action: {name: drop_vertical, args: {slot: 2}}
+  - action: {name: drop_vertical_last, args: {slot: 3}}
+  - action: flip_back
+  - action: door_a
+  - action: door_b
+  - action: door_c
+  - action: release_all
+  - action: reset

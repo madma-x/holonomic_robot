@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 import math
 from dataclasses import dataclass, field
-from typing import Dict
+from typing import Dict, List, Optional
 
 import rclpy
 from geometry_msgs.msg import PoseWithCovarianceStamped
@@ -14,9 +15,12 @@ from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.parameter_client import AsyncParameterClient
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool, Empty, Float32, Int32, String
 from std_srvs.srv import Trigger
 
+from robot_actuators.msg import ActuatorEvent
+from robot_actuators.srv import SelfTest
 from robot_hw_interfaces.msg import PumpState, SafetyState, ServoState
 
 
@@ -29,15 +33,21 @@ class GuiSnapshot:
     phase: str = "SETUP"
     match_active: bool = False
     match_ready: bool = False
-    current_task: str = "-"
-    queue_size: int = 0
-    mission_status: str = "UNKNOWN"
+    strategy_state: str = "-"
+    recorder_status: str = "-"
+    last_action: str = "-"
 
     safety_state: str = "UNKNOWN"
     servo_summary: str = "No data"
     pump_summary: str = "No data"
 
     service_feedback: str = "Ready"
+
+    # Check actuators (action_engine self-test). None = never run.
+    actuator_check_ok: Optional[bool] = None
+    actuator_check_running: bool = False
+    actuator_check_summary: str = "Not run"
+    actuator_check_lines: List[str] = field(default_factory=list)
 
     last_update: Dict[str, float] = field(default_factory=dict)
 
@@ -58,24 +68,22 @@ class RobotGuiRosInterface(Node):
         self.declare_parameter('game_stop_service', '/game/stop_match')
         self.declare_parameter('game_reset_pose_service', '/game/reset_pose')
         self.declare_parameter('game_state_manager_node_name', '/game_state_manager')
-        self.declare_parameter('planner_start_service', '/planner/start')
-        self.declare_parameter('planner_stop_service', '/planner/stop')
-        self.declare_parameter('planner_replan_service', '/planner/replan')
         self.declare_parameter('initial_pose_topic', '/initialpose')
         self.declare_parameter('initial_pose_frame', 'map')
         self.declare_parameter('initial_pose_x', 0.2)
         self.declare_parameter('initial_pose_y', 0.2)
         self.declare_parameter('initial_pose_yaw', 0.0)
         self.declare_parameter('reset_odom_topic', '/reset_odom')
+        self.declare_parameter('self_test_service', '/actuators/self_test')
 
         self.declare_parameter('topic_time_remaining', '/game/time_remaining')
         self.declare_parameter('topic_score', '/game/score')
         self.declare_parameter('topic_phase', '/game/phase')
         self.declare_parameter('topic_match_active', '/game/match_active')
         self.declare_parameter('topic_match_ready', '/game/match_ready')
-        self.declare_parameter('topic_current_task', '/planner/current_task')
-        self.declare_parameter('topic_queue_size', '/planner/queue_size')
-        self.declare_parameter('topic_mission_status', '/mission_executor/mission_status')
+        self.declare_parameter('topic_strategy_status', '/strategy/status')
+        self.declare_parameter('topic_recorder_status', '/match_recorder/status')
+        self.declare_parameter('topic_actuator_events', '/actuators/events')
         self.declare_parameter('topic_safety_state', '/safety_state')
         self.declare_parameter('topic_servo_state', '/servo_state')
         self.declare_parameter('topic_pump_state', '/pump_state')
@@ -97,10 +105,9 @@ class RobotGuiRosInterface(Node):
             'start_match': self.create_client(Trigger, str(self.get_parameter('game_start_service').value)),
             'stop_match': self.create_client(Trigger, str(self.get_parameter('game_stop_service').value)),
             'reset_pose': self.create_client(Trigger, str(self.get_parameter('game_reset_pose_service').value)),
-            'planner_start': self.create_client(Trigger, str(self.get_parameter('planner_start_service').value)),
-            'planner_stop': self.create_client(Trigger, str(self.get_parameter('planner_stop_service').value)),
-            'planner_replan': self.create_client(Trigger, str(self.get_parameter('planner_replan_service').value)),
         }
+        self._self_test_client = self.create_client(
+            SelfTest, str(self.get_parameter('self_test_service').value))
         self._game_state_params = AsyncParameterClient(
             self,
             str(self.get_parameter('game_state_manager_node_name').value),
@@ -153,21 +160,22 @@ class RobotGuiRosInterface(Node):
         )
         self.create_subscription(
             String,
-            str(self.get_parameter('topic_current_task').value),
-            self._task_cb,
-            10,
-        )
-        self.create_subscription(
-            Int32,
-            str(self.get_parameter('topic_queue_size').value),
-            self._queue_cb,
+            str(self.get_parameter('topic_strategy_status').value),
+            self._strategy_cb,
             10,
         )
         self.create_subscription(
             String,
-            str(self.get_parameter('topic_mission_status').value),
-            self._mission_cb,
-            10,
+            str(self.get_parameter('topic_recorder_status').value),
+            self._recorder_cb,
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                       durability=DurabilityPolicy.TRANSIENT_LOCAL),
+        )
+        self.create_subscription(
+            ActuatorEvent,
+            str(self.get_parameter('topic_actuator_events').value),
+            self._actuator_event_cb,
+            QoSProfile(depth=50, reliability=ReliabilityPolicy.RELIABLE),
         )
         self.create_subscription(
             SafetyState,
@@ -197,13 +205,17 @@ class RobotGuiRosInterface(Node):
                 phase=self._snapshot.phase,
                 match_active=self._snapshot.match_active,
                 match_ready=self._snapshot.match_ready,
-                current_task=self._snapshot.current_task,
-                queue_size=self._snapshot.queue_size,
-                mission_status=self._snapshot.mission_status,
+                strategy_state=self._snapshot.strategy_state,
+                recorder_status=self._snapshot.recorder_status,
+                last_action=self._snapshot.last_action,
                 safety_state=self._snapshot.safety_state,
                 servo_summary=self._snapshot.servo_summary,
                 pump_summary=self._snapshot.pump_summary,
                 service_feedback=self._snapshot.service_feedback,
+                actuator_check_ok=self._snapshot.actuator_check_ok,
+                actuator_check_running=self._snapshot.actuator_check_running,
+                actuator_check_summary=self._snapshot.actuator_check_summary,
+                actuator_check_lines=list(self._snapshot.actuator_check_lines),
                 last_update=dict(self._snapshot.last_update),
             )
         self._apply_stale_flags(snap)
@@ -223,6 +235,37 @@ class RobotGuiRosInterface(Node):
         future = client.call_async(Trigger.Request())
         future.add_done_callback(lambda f: self._on_service_result(service_key, f))
         self._set_feedback(f'Calling {service_key}...')
+
+    def run_actuator_check(self):
+        """Ask action_engine to test every actuator (refused by the engine during a match)."""
+        with self._lock:
+            if self._snapshot.actuator_check_running:
+                return
+        if not self._self_test_client.wait_for_service(timeout_sec=0.2):
+            self._set_feedback('Check actuators: action_engine not available')
+            return
+        with self._lock:
+            self._snapshot.actuator_check_running = True
+            self._snapshot.actuator_check_summary = 'Running...'
+            self._snapshot.actuator_check_lines = []
+        future = self._self_test_client.call_async(SelfTest.Request())
+        future.add_done_callback(self._on_actuator_check)
+        self._set_feedback('Check actuators: running (each actuator moves a little)')
+
+    def _on_actuator_check(self, future):
+        try:
+            response = future.result()
+        except Exception as error:  # noqa: BLE001
+            response, error_text = None, str(error)
+        else:
+            error_text = 'no response'
+        ok, summary, lines = format_self_test(response, error_text)
+        with self._lock:
+            self._snapshot.actuator_check_running = False
+            self._snapshot.actuator_check_ok = ok
+            self._snapshot.actuator_check_summary = summary
+            self._snapshot.actuator_check_lines = lines
+        self._set_feedback(f'Check actuators: {summary}')
 
     def reset_to_initial_position(self):
         """Publish initial pose so odometry/localization returns to configured start."""
@@ -359,20 +402,39 @@ class RobotGuiRosInterface(Node):
             self._snapshot.match_ready = bool(msg.data)
         self._mark_update('match_ready')
 
-    def _task_cb(self, msg: String):
+    def _strategy_cb(self, msg: String):
+        try:
+            data = json.loads(msg.data)
+        except ValueError:
+            return
+        text = f"{data.get('state')} {data.get('target') or ''} load {data.get('faces')}"
         with self._lock:
-            self._snapshot.current_task = str(msg.data)
-        self._mark_update('current_task')
+            self._snapshot.strategy_state = text
+        self._mark_update('strategy')
 
-    def _queue_cb(self, msg: Int32):
+    def _recorder_cb(self, msg: String):
+        try:
+            data = json.loads(msg.data)
+        except ValueError:
+            return
+        if data.get('recording'):
+            text = f"REC {str(data.get('folder', '')).rsplit('/', 1)[-1]}"
+        else:
+            text = f"idle (last: {data.get('last_status') or '-'})"
+        text += f", {data.get('disk_free_gb', '?')} GB free"
+        if data.get('warnings'):
+            text += f", {len(data['warnings'])} warning(s)"
         with self._lock:
-            self._snapshot.queue_size = int(msg.data)
-        self._mark_update('queue_size')
+            self._snapshot.recorder_status = text
+        self._mark_update('recorder')
 
-    def _mission_cb(self, msg: String):
+    def _actuator_event_cb(self, msg: ActuatorEvent):
+        if msg.kind not in ('job_done', 'engine'):
+            return
+        text = f'{msg.action}: {msg.message}' if msg.action else msg.message
         with self._lock:
-            self._snapshot.mission_status = str(msg.data)
-        self._mark_update('mission_status')
+            self._snapshot.last_action = text
+        self._mark_update('last_action')
 
     def _safety_cb(self, msg: SafetyState):
         if msg.state == SafetyState.SAFE_ON:
@@ -421,6 +483,31 @@ class RobotGuiRosInterface(Node):
             snap.servo_summary = f'{snap.servo_summary} (stale)'
         if now - last.get('pump', 0.0) > stale:
             snap.pump_summary = f'{snap.pump_summary} (stale)'
+
+
+def format_self_test(response, error_text: str = 'no response'):
+    """(ok, summary, one line per actuator) from a SelfTest response.
+
+    A refused test (match running, already running) leaves `ok` None so it
+    neither blocks nor clears arming."""
+    if response is None:
+        return False, f'FAILED: {error_text}', []
+    if not response.names:
+        return (None if response.message.startswith('refused') else False), response.message, []
+    lines = []
+    for i, name in enumerate(response.names):
+        values = []
+        for value, unit, fmt in ((response.position_deg[i], 'deg', '.0f'),
+                                 (response.current_ma[i], 'mA', '.0f'),
+                                 (response.temperature_c[i], 'C', '.0f'),
+                                 (response.voltage_v[i], 'V', '.1f')):
+            if not math.isnan(value):
+                values.append(f'{value:{fmt}} {unit}')
+        mark = 'OK  ' if response.ok[i] else 'FAIL'
+        lines.append(f'{mark} {name}: {response.details[i]}'
+                     + (f' ({", ".join(values)})' if values else ''))
+    lines.sort(key=lambda line: not line.startswith('FAIL'))      # failures first
+    return bool(response.success), response.message, lines
 
 
 def start_executor_thread(node: Node) -> tuple[SingleThreadedExecutor, threading.Thread]:

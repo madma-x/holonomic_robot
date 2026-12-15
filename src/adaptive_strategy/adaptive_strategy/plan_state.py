@@ -499,7 +499,7 @@ def _apply(m: PlanModel, s: PlanState, action, check_home=True, check_scen=True)
         # A flip-face leftover (< 3, laid flat) blocking the door (Max: parked with time left): the
         # door needs a full stack picked onto the empty flip face, so it may go before the end.
         door_free = (f == ff and 0 < s.faces[f] < m.capacity and not s.vert[f] and not s.door_used
-                     and s.door_zone < 0 and any(c >= m.capacity for c in table_full))
+                     and s.door_zone < 0 and any(c >= m.capacity for c in s.stacks))   # incl. steal piles
         # A face 1 / 2 stack with no wall left for it (every wall but Y5 built, Y5 kept for the door):
         # it would keep the robot out of the start zone - discard it, then build the door (Max)
         door_free = door_free or (

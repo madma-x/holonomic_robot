@@ -1,0 +1,10 @@
+# Spot index (spec 3.1) -> our stack names, matched by position (plan section 3).
+sensor_node_bridge:
+  ros__parameters:
+    link_timeout_s: 0.5
+    obstacle_inflation_m: 0.10
+    team: ''                 # 'yellow' | 'blue'; empty = read game_state_manager's team_color
+    holding_face: 0          # the spec's "gripper side" is read as this face (documentation only)
+    spot_names: [hi_1, hi_1_m, hi_2, hi_2_m, lo_1, lo_1_m, lo_2, lo_2_m, mid_hi, mid_lo]
+    spot_stacks: [Y_hi_1, B_hi_1, Y_hi_2, B_hi_2, Y_lo_1, B_lo_1, Y_lo_2, B_lo_2, mid_hi, mid_lo]
+    spot_labels: [P1, P9, P3, P7, P2, P10, P4, P8, P5, P6]

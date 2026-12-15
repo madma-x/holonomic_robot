@@ -3,7 +3,7 @@
 <package format="3">
   <name>feetech_node</name>
   <version>0.0.0</version>
-  <description>Feetech serial servo node — USB bus, MoveServo and ControlGripper action servers.</description>
+  <description>Feetech serial servo node — ST3215 USB bus, MoveServo action server, servo telemetry.</description>
   <maintainer email="maxmorlion2024@gmail.com">ovoleur</maintainer>
   <license>Apache-2.0</license>
 

@@ -15,12 +15,11 @@ ament_python_install_package(${PROJECT_NAME})
 
 # Install Python executables
 install(PROGRAMS
+  scripts/face_tool_node.py
   scripts/game_state_manager.py
-  scripts/mission_executor.py
+  scripts/post_match_node.py
+  scripts/test_match.py
   scripts/odom_theta_monitor.py
-  scripts/safety_arm_reset.py
-  scripts/task_planner.py
-  scripts/run_arm_sequence.py
   scripts/custom_object_delete_test
   DESTINATION lib/${PROJECT_NAME}
 )

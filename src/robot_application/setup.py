@@ -27,8 +27,6 @@ setup(
     entry_points={
         'console_scripts': [
             'game_state_manager = robot_application.game_state_manager:main',
-            'task_planner = robot_application.task_planner:main',
-            'mission_executor = robot_application.mission_executor:main',
             'odom_theta_monitor = robot_application.odom_theta_monitor:main',
             'custom_object_delete_test = robot_application.custom_object_delete_test:main',
             'environment_markers = robot_application.environment_markers:main',

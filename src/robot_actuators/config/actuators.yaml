@@ -1,0 +1,105 @@
+# Every actuator of the robot: bus ID, limits, settings and named poses.
+# Check after any edit: ros2 run robot_actuators actuator_check.py
+#
+# ALL IDS, ANGLES AND CURRENTS ARE DUMMY VALUES until the hardware tests.
+#
+# feetech: ST3215, 7.4 V. id = bus ID, limits in deg (0-360), torque_pct = max torque,
+#          max_speed_deg_s <= 298.8 (3400 steps/s).
+#          timeout_s = margin allowed on top of the travel time before "blocked".
+#          min_grip_current_ma = servo current that counts as "grabbed".
+# pwm:     id = PCA9685 channel, limits in deg (0-180), travel_s = time allowed
+#          for a move, because these servos have no position feedback.
+# pump:    id = pump ID, settle times after switching on and off.
+#
+# Every servo needs a `stow` pose: reset (also run when safety is removed) goes there.
+# Face 0 elevator: rest (`stow`) is the pick height (alias of `pick`).
+# Two poses may share a value on purpose, but cannot be closer than the tolerance.
+
+actuators:
+  # ---------- face 0: pumps, flip and door ----------
+  face0.elevator:          # pick and flip
+    driver: feetech
+    id: 1
+    limits: {min_deg: 20, max_deg: 200, max_speed_deg_s: 280, torque_pct: 70}
+    tolerance_deg: 2.0
+    timeout_s: 1.5
+    poses:
+      flip_clear: 60       # high enough for the flipper to rotate
+      vertical_carry: 80   # carrying vertical boxes
+      vertical_drop: 110   # vertical box touches the ground
+      pick_raised: 140     # no longer used by the pick (kept for the table tests)
+      drop: 145            # horizontal stack touches the ground
+      pick: 150            # pick height = rest position
+      stow: 150            # rest = pick height (alias of `pick`)
+
+  face0.elevator2:         # lifts the door's third box
+    driver: feetech
+    id: 2
+    limits: {min_deg: 20, max_deg: 200, max_speed_deg_s: 280, torque_pct: 70}
+    tolerance_deg: 2.0
+    timeout_s: 1.5
+    poses: {stow: 30, down: 30, up: 120, max: 200}   # max = its limit, arms deployed for the pick
+
+  face0.flipper:
+    driver: feetech
+    id: 3
+    limits: {min_deg: 60, max_deg: 210, max_speed_deg_s: 280, torque_pct: 70}
+    tolerance_deg: 2.0
+    timeout_s: 1.5
+    poses: {stow: 90, horizontal: 90, vertical: 180}
+
+  face0.pump1: {driver: pump, id: 1, settle_on_s: 0.15, settle_off_s: 0.20}
+  face0.pump2: {driver: pump, id: 2, settle_on_s: 0.15, settle_off_s: 0.20}
+  face0.pump3: {driver: pump, id: 3, settle_on_s: 0.15, settle_off_s: 0.20}
+
+  face0.door_arm_left:
+    driver: pwm
+    id: 0
+    limits: {min_deg: 0, max_deg: 180}
+    travel_s: 0.30
+    poses: {stow: 0, out: 90, press: 90}   # press: PLACEHOLDER = out
+
+  face0.door_arm_right:
+    driver: pwm
+    id: 1
+    limits: {min_deg: 0, max_deg: 180}
+    travel_s: 0.30
+    poses: {stow: 180, out: 90, press: 90}   # press: PLACEHOLDER = out
+
+  # ---------- face 1: 2 Feetech grippers, stowed when empty ----------
+  face1.grip_a:
+    driver: feetech
+    id: 4
+    limits: {min_deg: 40, max_deg: 150, max_speed_deg_s: 280, torque_pct: 50}
+    tolerance_deg: 3.0
+    min_grip_current_ma: 200
+    timeout_s: 1.0
+    poses: {stow: 45, grip: 120}
+
+  face1.grip_b:
+    driver: feetech
+    id: 5
+    limits: {min_deg: 40, max_deg: 150, max_speed_deg_s: 280, torque_pct: 50}
+    tolerance_deg: 3.0
+    min_grip_current_ma: 200
+    timeout_s: 1.0
+    poses: {stow: 45, grip: 120}
+
+  # ---------- face 2: 2 Feetech grippers, stowed when empty ----------
+  face2.grip_a:
+    driver: feetech
+    id: 6
+    limits: {min_deg: 40, max_deg: 150, max_speed_deg_s: 280, torque_pct: 50}
+    tolerance_deg: 3.0
+    min_grip_current_ma: 200
+    timeout_s: 1.0
+    poses: {stow: 45, grip: 120}
+
+  face2.grip_b:
+    driver: feetech
+    id: 7
+    limits: {min_deg: 40, max_deg: 150, max_speed_deg_s: 280, torque_pct: 50}
+    tolerance_deg: 3.0
+    min_grip_current_ma: 200
+    timeout_s: 1.0
+    poses: {stow: 45, grip: 120}

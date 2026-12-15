@@ -36,12 +36,33 @@ def generate_launch_description():
 
     use_sim_time = LaunchConfiguration('use_sim_time')
 
-    motion_controller_stack_launch = IncludeLaunchDescription(
+    can_bridge_launch = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             PathJoinSubstitution([
-                FindPackageShare('robot_application'),
+                FindPackageShare('can_interface'),
                 'launch',
-                'motion_controller_stack.launch.py',
+                'can_bridge.launch.py',
+            ])
+        )
+    )
+
+    # Table tags -> initial pose (to be replaced by the new vision package).
+    aruco_localization_launch = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            PathJoinSubstitution([
+                FindPackageShare('aruco_localization'),
+                'launch',
+                'aruco_localization.launch.py',
+            ])
+        )
+    )
+
+    sensor_bridge_launch = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            PathJoinSubstitution([
+                FindPackageShare('sensor_node_bridge'),
+                'launch',
+                'sensor_node_bridge.launch.py',
             ])
         )
     )
@@ -257,8 +278,12 @@ def generate_launch_description():
             output='screen'
         ),
 
-        # ── ArUco alignment stack (CAN bridge + manager + alignment + debug) ─
-        motion_controller_stack_launch,
+        # ── CAN bridge (wheels, /odom) + ArUco table-tag localization ───────
+        can_bridge_launch,
+        aruco_localization_launch,
+
+        # ── STM32 sensor node over CAN: pick spots, free boxes, obstacles, holding ──
+        sensor_bridge_launch,
 
         # ──  GPIO latch start trigger) ─────────
         gpio_launch,
@@ -276,26 +301,45 @@ def generate_launch_description():
             ]
         ),
 
-        # Task planner node
+        # 85-100 s: egg and launcher if inside the start zone, then release_all
         Node(
             package='robot_application',
-            executable='task_planner.py',
-            name='task_planner',
+            executable='post_match_node.py',
+            name='post_match',
             output='screen',
-            parameters=[
-                os.path.join(app_dir, 'config', 'robot_application.yaml')
-            ]
         ),
 
-        # Mission executor node
+        # ── Actuators: Feetech bus + action engine (pumps/PWM need rp2040_bridge) ─
+        Node(
+            package='feetech_node',
+            executable='feetech_node',
+            name='feetech_node',
+            output='screen',
+            parameters=[os.path.join(get_package_share_directory('feetech_node'),
+                                     'config', 'feetech_config.yaml')],
+        ),
+        Node(
+            package='robot_actuators',
+            executable='action_engine_node.py',
+            name='action_engine',
+            output='screen',
+        ),
+        # The strategy's /face_tool on the real actuators (same contract as the sim)
         Node(
             package='robot_application',
-            executable='mission_executor.py',
-            name='mission_executor',
+            executable='face_tool_node.py',
+            name='face_tool_node',
             output='screen',
-            parameters=[
-                os.path.join(app_dir, 'config', 'robot_application.yaml')
-            ]
+        ),
+
+        # ── One log folder per match (bag, events, logs, config, version) ───
+        Node(
+            package='match_recorder',
+            executable='match_recorder',
+            name='match_recorder',
+            output='screen',
+            parameters=[os.path.join(get_package_share_directory('match_recorder'),
+                                     'config', 'recorder.yaml')],
         ),
 
        # ── RViz ─────────────────────────────────────────────────────────────

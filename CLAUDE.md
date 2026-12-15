@@ -56,7 +56,9 @@ Max and Claude.
 
 - Table 3000 × 2000 mm. Map frame: origin at the yellow-end corner,
   x along the 3 m length (yellow x≈0, blue x≈3), y along the 2 m width.
-- Match **85 s**, two robots. Yellow starts in the square x 0–0.5, y 0.75–1.25;
+- Match **100 s**, two robots. Tasks end at **85 s** (small robots come out): the
+  sim and the strategy play 85 s; on the robot 85-100 s is the post-match phase
+  (egg, launcher in the start zone, release all), pumps off at 100 s. Yellow starts in the square x 0–0.5, y 0.75–1.25;
   blue mirrored (x → 3 − x). **The robot must end inside its zone.**
 - Boxes **320 × 110 × 110 mm**.
 - **10 pick stacks of 3 boxes** (IDs **P1–P10**): 4 along each long edge, 2 in
@@ -126,9 +128,9 @@ scored match (headless no-ROS, full RViz session, or manual launch).
 
 ## Strategy: `src/adaptive_strategy`
 
-Sensor-realistic match strategy (not the old `robot_application/task_planner`,
-which is a dead-code-riddled priority scheduler with no real opponent
-awareness). `strategy_node` never reads ground truth (no `/opponent/odom`, no
+Sensor-realistic match strategy (last season's `task_planner` / `mission_executor`
+stack was removed on 2026-11-24; actuators and match logs: see
+[docs/actuator_actions_plan.md](docs/actuator_actions_plan.md)). `strategy_node` never reads ground truth (no `/opponent/odom`, no
 `/sim/score`) - only what the real robot will have: the map pose (TF),
 `/opponent/estimate`, `/camera/detections`, `/face_tool` (sim-only for now -
 the real robot has no equivalent action yet, see `robot_actuators`),

@@ -134,6 +134,12 @@ strategy_node:
     # are dumped first as +1 extras in already-built zones.
     final_zone_index: 5
     door_min_time_s: 18.0     # don't start a door with less match time left
+    # Loose boxes (sensor free boxes) picked on the way: small detour AND worth it (Max, 2026-11-28)
+    free_box_detour_m: 0.4
+    free_box_min_count: 2
+    free_box_single_detour_m: 0.15   # a single box only below this detour
+    free_box_max_m: 2.5
+    short_pile_late_s: 20.0   # PlannerBrain: below this time left a short pile instead of the door is allowed
 
     # Search planner (planner_brain.PlannerBrain) - ignored by StrategyCore.
     use_scenarios: true
@@ -287,7 +293,8 @@ strategy_node:
     # pocket) -> bare footprint on the global costmap for evac_bare_s
     evac_search_m: 0.40
     evac_inset_m: 0.02
-    evac_bare_s: 2.0
+    evac_bare_s: 2.0              # TODO(Max, 2026-11-25): candidate for removal - while bare, the planner ignores
+                                  # the carried boxes, so a path can sweep them into piles/towers and knock objects over
     inflation_radius_empty_m: 0.28
     gap_block_m: 0.33             # gaps narrower than this between castle piles / towers / discards are closed for
                                   # path planning (bare robot is 0.31 m across its corners; Max: Nav2 tried Y2-Y4)

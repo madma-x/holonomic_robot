@@ -23,6 +23,11 @@ needing to understand their fill strategy.
 
 import math
 
+from table_sim.field import StackSpec
+
+# SpotState / FreeBox state values (robot_hw_interfaces)
+BOX_1, BOX_3, S_EMPTY = 3, 5, 1
+
 
 class StackBelief:
     @staticmethod
@@ -122,6 +127,12 @@ class StackBelief:
         # this 0.4x0.2m zone" - same reasoning as table_sim/world.py's own
         # pile_pose for rendering/collision.
         self._zone_pose = {}
+        # Boxes lying on the floor that the sensor node reports (lost / pushed over / put down): a dynamic
+        # StackSpec each, named fb<id>, counted in _count like a stack.
+        self.dyn = {}
+        self.steal_meas = {}           # steal pile name -> {x, y, yaw, age_s} measured by the sensor node (docking pose)
+        self.banned_zones = set()      # zone labels best_drop skips for now (a drop kept failing there)
+        self.closed_zones = set()      # partly filled zones (a short load went in): nothing else fits there, skipped for good
 
     def _opponent_near(self, stack, opp):
         """True if the opponent currently looks to be headed for `stack`'s
@@ -176,6 +187,100 @@ class StackBelief:
                 self._fresh[name] = True
             elif name in self._enemy_zone:
                 self._enemy_zone[name] = int(count)
+
+    def _set(self, name, n, t):
+        self._count[name], self._last_seen[name], self._fresh[name] = float(n), t, True
+
+    def on_spot_state(self, name, state, age_s, t):
+        """Sensor node spot state (VL53, seen `age_s` ago): BOX_n -> n, EMPTY -> 0, UNSEEN / PENDING /
+        PICKED: no information. Only a sighting newer than what we know (camera, our own pick) counts.
+        True if the stack just became empty."""
+        if name not in self._count or age_s < 0 or t - age_s <= self._last_seen[name]:
+            return False
+        if BOX_1 <= state <= BOX_3:
+            self._set(name, state - 2, t - age_s)
+        elif state == S_EMPTY:
+            was = self._count[name]
+            self._set(name, 0, t - age_s)
+            return was >= 0.5
+        return False
+
+    def on_spot_emptied(self, name, t):
+        """SPOT_EMPTIED: seen full, then empty without our pick - the opponent took it."""
+        if name in self._count:
+            was = self._count[name]
+            self._set(name, 0, t)
+            return was >= 0.5
+        return False
+
+    def on_free_boxes(self, boxes, t):
+        """Free boxes from the sensor node. Boxes in the opponent's drop zones set the steal piles' counts
+        (the list is complete: a pile not in it is empty); other lying boxes become dynamic pick targets.
+        Returns the names that just became empty."""
+        zeroed, steal_seen, live = [], set(), set()
+        opp_steal = [s for s in self.field.stacks if s.steal_zone and self.field.zone(s.steal_zone).team != self.team]
+        for b in boxes:
+            if not BOX_1 <= b['state'] <= BOX_3:
+                continue                         # standing / count unknown: not picked
+            n = b['state'] - 2
+            if b['in_opponent_zone']:
+                st = min(opp_steal, key=lambda s: math.hypot(s.x - b['x'], s.y - b['y']), default=None)
+                zs = self.field.zone(st.steal_zone) if st is not None else None
+                if st is not None and math.hypot(zs.x - b['x'], zs.y - b['y']) < 0.35:
+                    self._set(st.name, n, t)
+                    self.steal_meas[st.name] = {'x': b['x'], 'y': b['y'], 'yaw': b['yaw'], 'age_s': b.get('age_s', 0.0)}
+                    steal_seen.add(st.name)
+                continue
+            name = f"fb{b['id']}"
+            spec = self.dyn.get(name)
+            if spec is None:
+                spec = self.dyn[name] = StackSpec(name, b['x'], b['y'], self.field.box_length,
+                                                  self.field.box_width, b['yaw'], [], 'center', f"F{b['id']}")
+                self._set(name, n, t)
+            spec.x, spec.y, spec.th = b['x'], b['y'], b['yaw']
+            self._set(name, n, t)
+            live.add(name)
+        for st in opp_steal:
+            if st.name not in steal_seen:
+                if self._count[st.name] >= 0.5:
+                    zeroed.append(st.name)
+                self._set(st.name, 0, t)
+        for name in self.dyn:
+            if name not in live and self._count[name] > 0:
+                self._set(name, 0, t)
+                zeroed.append(name)
+        return zeroed
+
+    def free_candidates(self, t, exclude=()):
+        """[(name, x, y, believed count)] of the lying boxes still believed there."""
+        out = []
+        for name, s in self.dyn.items():
+            c = int(round(self.believed_count(s, t)))
+            if name not in exclude and c >= 1:
+                out.append((name, s.x, s.y, c))
+        return out
+
+    def available_counts(self, t):
+        """Believed box counts of everything pickable (stacks, steal piles, lying boxes); our own walls excluded."""
+        out = []
+        for st in self.field.stacks:
+            sz = getattr(st, 'steal_zone', '')
+            if sz and self.field.zone(sz).team == self.team:
+                continue
+            out.append(self.believed_count(st, t))
+        out += [self.believed_count(s, t) for s in self.dyn.values()]
+        return out
+
+    def next_free(self, from_xy, t, max_d, exclude=()):
+        """Nearest lying box (within max_d) still believed there, or None."""
+        best, best_d = None, max_d
+        for name, s in self.dyn.items():
+            if name in exclude or self.believed_count(s, t) < 0.5:
+                continue
+            d = math.hypot(s.x - from_xy[0], s.y - from_xy[1])
+            if d < best_d:
+                best, best_d = s, d
+        return best
 
     def on_pick_result(self, stack_name, success, count, t):
         if stack_name not in self._count:
@@ -328,7 +433,8 @@ class StackBelief:
         wins - caller falls back to 'wait' when the due zone can't be acted
         on right now (see core.py's _decide)."""
         zs = [z for z in self.field.team_zones(self.team)
-              if z.label not in self._excluded_zones
+              if z.label not in self._excluded_zones and z.label not in self.banned_zones
+              and z.label not in self.closed_zones
               and (z.shape == 'rect' or (include_vertical and z.shape == 'circle'))]
 
         def sort_key(z):

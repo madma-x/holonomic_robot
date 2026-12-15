@@ -3,7 +3,7 @@
 <package format="3">
   <name>motion_controller</name>
   <version>0.0.0</version>
-  <description>Integrated motion controller for visual servo alignment and relative moves with dual PID control loops</description>
+  <description>Nav2 controller plugin motion_controller::PurePursuitController (holonomic pure pursuit, docking stage, opponent safety filter), shared by the sim and the real robot</description>
   <maintainer email="robot@example.com">Robot</maintainer>
   <license>MIT</license>
 
@@ -13,7 +13,6 @@
   <depend>rclcpp_lifecycle</depend>
   <depend>geometry_msgs</depend>
   <depend>nav_msgs</depend>
-  <depend>aruco_interfaces</depend>
   <depend>nav2_core</depend>
   <depend>nav2_costmap_2d</depend>
   <depend>pluginlib</depend>

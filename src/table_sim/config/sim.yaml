@@ -49,6 +49,17 @@ tool:
   drop_tol_across_m: 0.05    # ... and across it
   drop_tol_angle_deg: 10.0   # ... and max angle between box and zone
   flip_time: 0.50            # s to flip a face's held boxes horizontal -> vertical
+  prepare_time: 0.40         # s of FaceTool PREPARE_PICK (face 0: elevator up, arms deployed) - placeholder
+  prepare_reach: 0.40        # PREPARE_PICK reports the stack within this of face 0 (255 = none)
+  # Sensor node (VL53L8CX per face): a pick spot is seen when its centre is within this angle of a face
+  # normal and between min and max range; unseen spots keep their last reported state.
+  vl53_half_angle_deg: 30.0
+  vl53_min_m: 0.30
+  vl53_max_m: 2.0
+  # Loss injection (our robot only; 0 = off, seeded from the world seed)
+  pick_slip_prob: 0.0        # a pick gets n-1 boxes (the slipped box stays in the stack)
+  push_over_prob: 0.0        # the stack falls over: nothing picked, the boxes lie next to the spot
+  transit_loss_prob: 0.0     # per second while moving with face 0 loaded: one box falls behind
 
 lidar:
   samples: 500               # SL C1 ~ 0.72 deg at 10 Hz

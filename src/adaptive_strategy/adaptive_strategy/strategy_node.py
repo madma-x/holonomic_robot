@@ -60,6 +60,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 
 from table_sim.field import Field
 from table_sim.geometry import polygon_from_truncated_triangle, rect_poly
+from robot_hw_interfaces.msg import FreeBoxArray, SensorEvent, SpotStateArray
 from table_sim_interfaces.action import FaceTool
 from table_sim_interfaces.msg import CameraDetections
 
@@ -225,6 +226,16 @@ class StrategyNode(Node):
         self.create_subscription(Float32, '/game/time_remaining', self._on_time, 10)
         self.create_subscription(Bool, '/game/match_active', self._on_active, 10)
         self.create_subscription(Int32, '/sim/reset_event', self._on_reset, 10)
+        # sensor node / face_tool_node (the sim publishes the same topics): spots, free boxes, events, load
+        self._load = None
+        self._spots_msg = self._free_msg = None            # (message, rx time s)
+        self._sens_events = []
+        latched_sub = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                                 reliability=ReliabilityPolicy.RELIABLE)
+        self.create_subscription(String, '/robot/load', self._on_load, latched_sub)
+        self.create_subscription(SpotStateArray, '/sensors/spots', self._on_spots, 10)
+        self.create_subscription(FreeBoxArray, '/sensors/free_boxes', self._on_free, 10)
+        self.create_subscription(SensorEvent, '/sensors/events', self._on_sens_event, 50)
 
         self.tool = ActionClient(self, FaceTool, '/face_tool')
 
@@ -308,6 +319,37 @@ class StrategyNode(Node):
         p, v = m.pose.pose.position, m.twist.twist.linear
         return (p.x, p.y, v.x, v.y, math.sqrt(max(0.0, m.pose.covariance[0])), max(0.0, age))
 
+    def _on_load(self, msg):
+        try:
+            self._load = json.loads(msg.data)
+        except ValueError:
+            self._load = None
+
+    def _on_spots(self, msg):
+        self._spots_msg = (msg, self._now_s())
+
+    def _on_free(self, msg):
+        self._free_msg = (msg, self._now_s())
+
+    def _on_sens_event(self, msg):
+        self._sens_events.append({'event': int(msg.event), 'arg': int(msg.arg), 'seq': int(msg.seq)})
+
+    def _sensor_obs(self):
+        """(spots, free_boxes, events) for the Observation; None while the sensor node is stale or silent.
+        age_s is brought up to now (the messages come on change / 2 Hz)."""
+        now, spots, free = self._now_s(), None, None
+        if self._spots_msg is not None and not self._spots_msg[0].stale:
+            m, rx = self._spots_msg
+            spots = [{'index': s.index, 'name': s.name, 'label': s.label, 'state': s.state,
+                      'reappeared': s.reappeared, 'x': s.x, 'y': s.y, 'yaw': s.yaw,
+                      'age_s': -1.0 if s.age_s < 0 else s.age_s + now - rx} for s in m.spots]
+        if self._free_msg is not None and not self._free_msg[0].stale:
+            m, rx = self._free_msg
+            free = [{'id': b.id, 'in_opponent_zone': b.in_opponent_zone, 'state': b.state, 'x': b.x, 'y': b.y,
+                     'yaw': b.yaw, 'age_s': -1.0 if b.age_s < 0 else b.age_s + now - rx} for b in m.boxes]
+        events, self._sens_events = self._sens_events, []
+        return spots, free, events
+
     def _on_cam(self, msg):
         self._last_cam = dict(zip(msg.names, msg.counts))
 
@@ -337,6 +379,8 @@ class StrategyNode(Node):
         self._pending_face = self._pending_mode = None
         self._flip_in_flight = False
         self._flip_result = None
+        self._load = self._spots_msg = self._free_msg = None
+        self._sens_events = []
         self._pending_flip_face = None
         self._objects_key = None
         self._footprint_key = None
@@ -603,7 +647,12 @@ class StrategyNode(Node):
     def _evac_point(self):
         """Nearest point the global planner can start from, when the robot centre is in a cell it treats
         as blocked (OccupancyGrid >= 99: inscribed / lethal), else None. No free cell within evac_search_m
-        (a closed pocket): publish the bare footprint to the global costmap for evac_bare_s instead."""
+        (a closed pocket): publish the bare footprint to the global costmap for evac_bare_s instead.
+
+        TODO(Max, 2026-11-25): the bare-footprint fallback is a candidate for removal. While it is
+        active the global planner only keeps the bare robot clear, not the carried boxes, so the path
+        can drag the held stacks through piles / towers and knock objects over. Replace it with
+        something that keeps the loaded outline (e.g. a direct back-out along the dock axis)."""
         if self._gcm is None or self.pose is None or not any(self.brain.faces):
             return None
         import numpy as np
@@ -619,7 +668,7 @@ class StrategyNode(Node):
         ii, jj = np.nonzero((win < 99) & (win >= 0))
         if len(ii) == 0:
             now = self.get_clock().now().nanoseconds * 1e-9
-            if now >= self._bare_until:
+            if now >= self._bare_until:      # TODO: candidate for removal, see docstring
                 self.get_logger().info('evacuate: no free cell within %.2f m, bare footprint for %.1f s'
                                        % (self._evac_search, self._evac_bare_s))
             self._bare_until = now + self._evac_bare_s
@@ -863,6 +912,7 @@ class StrategyNode(Node):
         self._flip_result = None
 
         ranges, angle_min, angle_inc, lidar_yaw = None, -math.pi, 0.0, 0.0   # opponent: opponent_node
+        spots, free, events = self._sensor_obs()
 
         # match_time derived from the authoritative /game/time_remaining
         # clock (not wall time, which wouldn't track a sim rtf != 1 and
@@ -874,7 +924,8 @@ class StrategyNode(Node):
                           angle_inc=angle_inc, lidar_yaw=lidar_yaw, cam=cam,
                           tool_busy=self._action_in_flight, result=result,
                           flip_busy=self._flip_in_flight, flip_result=flip_result,
-                          evac=self._evac_point(), opp_est=self._opp_estimate())
+                          evac=self._evac_point(), opp_est=self._opp_estimate(),
+                          load=self._load, spots=spots, free_boxes=free, sensor_events=events)
         # real elapsed (sim) time since the last step: a step after a long replan covers more
         # than one control period (blocked / stall timers must count it)
         now_ns = self.get_clock().now().nanoseconds

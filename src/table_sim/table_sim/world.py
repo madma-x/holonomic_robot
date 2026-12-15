@@ -29,6 +29,13 @@ PICK = 0
 DROP = 1
 FLIP = 2
 DROP_FLOOR = 3     # put a face's horizontal stack down on the bare floor (anywhere), to repick it with another face
+PREPARE_PICK = 4   # face 0: arms up at the approach point (timed step); result count = stack height in front (255 none)
+
+# The sensor node's 10 pick spots (spec index order) -> our stack names (docs/face0_pick_and_load_plan.md §3)
+SPOT_NAMES = ['Y_hi_1', 'B_hi_1', 'Y_hi_2', 'B_hi_2', 'Y_lo_1', 'B_lo_1', 'Y_lo_2', 'B_lo_2', 'mid_hi', 'mid_lo']
+# SpotState.state values (robot_hw_interfaces/msg/SpotState.msg); BOX_n = 2 + n
+S_UNSEEN, S_EMPTY, S_PENDING, S_PICKED = 0, 1, 2, 6
+EV_SPOT_EMPTIED = 4        # SensorEvent.SPOT_EMPTIED
 
 
 class RobotModel:
@@ -153,6 +160,12 @@ class World:
         self.opp_safety_stop_margin_m = float(opp_cfg2.get('safety_stop_margin_m', 0.2))
         self.opp_safety_stop_min_gap_m = float(opp_cfg2.get('safety_stop_min_gap_m', 0.03))
         self.duration = field.match_duration
+        # Loss injection (default 0 = off). Own RNG: never disturbs the other random streams.
+        self.loss_rng = random.Random(seed + 7919)
+        t_ = self.tool
+        self.p_slip = float(t_.get('pick_slip_prob', 0.0))
+        self.p_push = float(t_.get('push_over_prob', 0.0))
+        self.p_transit = float(t_.get('transit_loss_prob', 0.0))
         # Testing convenience (toggled via sim_node's /sim/set_infinite_time,
         # the match panel's button) - lets a tuning session run as long as
         # needed without the 85s match ending underneath it. Preserved
@@ -197,6 +210,15 @@ class World:
         # count, zone]}. Their boxes are counted in self.zones[zone] (extras, +1 each); solid like piles.
         self.extra_piles: Dict[str, list] = {}
         self._floor_n = 0
+        # What our sensor node reports (see update_sensors): per pick spot the last state, when it
+        # was last seen; events for /sensors/events and the face_tool_node's /robot/load.
+        self.sens_spots = {n: {'state': S_UNSEEN, 'seen': -1.0, 'reappeared': False} for n in SPOT_NAMES}
+        self.sensor_events: list = []
+        self.load_events: list = []
+        self._sens_seq = 0
+        self._sens_total = 0
+        self._load_seq = 0
+        self._inject = {'slip': 0, 'push_over': 0, 'drop_fail': 0}
         self.robots: Dict[str, RobotState] = {}
         for name, team in (('us', self.team_us), ('opp', other_team(self.team_us))):
             m = self.models[name]
@@ -283,6 +305,15 @@ class World:
                 return False, 'face full'
             e = float(self.tool.get('pick_engage_time', 0.4))
             r.action = Action(face, PICK, self.time, e, engage=e, phase='engaging')
+        elif mode == PREPARE_PICK:
+            if face != 0:
+                return False, 'prepare only on face 0'
+            if r.vertical[face]:
+                return False, 'face is flipped vertical, drop all boxes first'
+            if r.free_slots(face) == 0:
+                return False, 'face full'
+            r.action = Action(face, PREPARE_PICK, self.time, float(self.tool.get('prepare_time', 0.4)),
+                              phase='preparing')
         elif mode == DROP:
             if r.faces[face] == 0:
                 return False, 'face empty'
@@ -403,8 +434,8 @@ class World:
                 polys.extend(self.held_polys(r, f))
         return polys
 
-    def stack_in_reach(self, r: RobotState, f):
-        reach = float(self.tool.get('pick_reach', 0.05))
+    def stack_in_reach(self, r: RobotState, f, reach=None):
+        reach = float(self.tool.get('pick_reach', 0.05)) if reach is None else reach
         max_ang = math.radians(float(self.tool.get('pick_max_angle_deg', 25.0)))
         max_lat = float(self.tool.get('pick_max_lateral', 0.12))
         c, n = self.face_frame(r, f)
@@ -520,8 +551,20 @@ class World:
                     self._event(f'{r.name} picked {n} from floor pile {name} on face {a.face}')
                     return
                 n = min(r.free_slots(a.face), self.stacks[name])
-                self.stacks[name] -= n
                 sz = self._steal_zone.get(name)
+                reported = n
+                if sz is None and n > 0 and r.name == 'us':
+                    loss = self._pick_loss()
+                    if loss == 'push':           # the stack falls over: nothing picked, the rest lies next to it
+                        self._push_over(r, name)
+                        self._load_event('pick_failed', a.face, r.faces[a.face], self.field.label(name))
+                        reported = n = 0
+                    elif loss == 'slip':         # one box slips and stays; the pick still reports the stack height
+                        n -= 1
+                        self._load_event('pick_failed', a.face, r.faces[a.face] + n, self.field.label(name))
+                self.stacks[name] -= n
+                if name in self.sens_spots and r.name == 'us':
+                    self.sens_spots[name].update(state=S_PICKED, reappeared=False)
                 if sz is not None:                   # stolen from the opponent's pile
                     self.zones[sz] -= n
                     if self.zones[sz] < self.field.zone_capacity:
@@ -529,13 +572,23 @@ class World:
                     if self.zones[sz] <= 0:
                         self.pile_pose.pop(sz, None)
                 r.faces[a.face] += n
-                a.attached, a.count, a.target = True, n, name
+                a.attached, a.count, a.target = True, reported, name
                 a.duration = a.engage + n * float(self.tool.get('pick_time_per_box', 0.2))
                 a.phase = 'lifting'
                 self._event(f'{r.name} picked {n} from {self.field.label(name)} on face {a.face}')
             elif a.attached and el >= a.duration:
                 lbl = a.target if a.target.startswith('floor') else self.field.label(a.target)
                 self._finish(r, a, True, a.count, f'picked {a.count} from {lbl}')
+        elif a.mode == PREPARE_PICK:
+            if el >= a.duration:
+                name = self.stack_in_reach(r, a.face, reach=float(self.tool.get('prepare_reach', 0.4)))
+                if name is None:
+                    n = 255
+                elif name in self.floor_piles:
+                    n = min(3, self.floor_piles[name][3])
+                else:
+                    n = min(3, self.stacks[name])
+                self._finish(r, a, True, n, 'ready to dock' if name else 'ready, nothing in front')
         elif a.mode == DROP_FLOOR:
             if el >= a.duration:
                 x, y, th = self._face_drop_pose(r, a.face)
@@ -547,6 +600,12 @@ class World:
                 self._event(f'{r.name} put {n} on the floor ({name}) from face {a.face} at ({x:.2f}, {y:.2f})')
                 self._finish(r, a, True, n, f'dropped {n} on the floor ({name})')
         else:
+            if el >= a.duration and r.name == 'us' and self._inject['drop_fail'] > 0 and r.faces[a.face] > 0:
+                self._inject['drop_fail'] -= 1
+                zn, _s = self.zone_under_face(r, a.face)
+                self._load_event('drop_failed', a.face, r.faces[a.face], self.field.label(zn) if zn else '')
+                self._finish(r, a, False, 0, 'drop failed (injected)')
+                return
             if el >= a.duration and self._try_discard(r, a):
                 return
             if el >= a.duration:
@@ -677,6 +736,8 @@ class World:
                     r.vertical[a.face] = False
                     r.vertical_slots[a.face] = [False, False, False]
                 self._event(f'{r.name} dropped {n} in {label} from face {a.face}')
+                if r.name == 'us':
+                    self._load_event('drop_confirmed', a.face, r.faces[a.face], label)
                 self._finish(r, a, True, n, f'dropped {n} in {label}')
 
     def discard_under_face(self, r: RobotState, f):
@@ -730,6 +791,8 @@ class World:
             r.vertical_slots[a.face] = [False, False, False]
         self._event(f'{r.name} discarded {n}{" standing" if vert else ""} next to {label} from face {a.face} '
                     f'(extras, +1 each)')
+        if r.name == 'us':
+            self._load_event('drop_confirmed', a.face, r.faces[a.face], label)
         self._finish(r, a, True, n, f'discarded {n} in {label}')
         return True
 
@@ -763,6 +826,8 @@ class World:
             self._substep(h)
         self._sync_steal()
         self._check_keepout()
+        self._transit_loss(dt)
+        self.update_sensors('us')
 
     def _sync_steal(self):
         """Steal 'stacks' mirror the horizontal piles in the enemy drop zones (towers/doors are not pickable)."""
@@ -936,6 +1001,148 @@ class World:
                             b.contacts += 1
                             self._event(f'robots collided (closing speed {-rel:.2f} m/s)')
         a.in_contact = b.in_contact = touching
+
+    # ------------------------------------------------------- loss injection
+    def inject(self, kind, **kw):
+        """Scripted hook for tests. 'slip' / 'push_over' / 'drop_fail': the next pick / pick / drop
+        fails that way. 'transit_loss' (face=0): one box falls off now. 'opponent_takes'
+        (name=<stack name>): the opponent empties that stack."""
+        if kind in self._inject:
+            self._inject[kind] += int(kw.get('n', 1))
+        elif kind == 'transit_loss':
+            self._lose_box(self.robots['us'], int(kw.get('face', 0)))
+        elif kind == 'opponent_takes':
+            self.stacks[kw['name']] = 0
+        else:
+            raise ValueError(kind)
+
+    def _pick_loss(self):
+        for k, p in (('push_over', self.p_push), ('slip', self.p_slip)):
+            if self._inject[k] > 0:
+                self._inject[k] -= 1
+                return 'push' if k == 'push_over' else 'slip'
+            if p > 0 and self.loss_rng.random() < p:
+                return 'push' if k == 'push_over' else 'slip'
+        return None
+
+    def _add_floor_pile(self, x, y, th, n):
+        self._floor_n += 1
+        self.floor_piles[f'floor{self._floor_n}'] = [float(x), float(y), float(th), n]
+
+    def _push_over(self, r, name):
+        """The stack falls: its boxes lie as one pile next to it (along its long side, clear of the
+        other stacks and the border)."""
+        st, n = self.field.stack(name), self.stacks[name]
+        c, sn = math.cos(st.th), math.sin(st.th)
+        gap = self.field.box_length + 0.04
+        cands = [(st.x + c * gap * k, st.y + sn * gap * k) for k in (1, -1)]
+        others = [o for o in self.field.stacks if o.name != name and not o.steal_zone]
+        ok = [(x, y) for x, y in cands if 0.08 < x < self.field.length - 0.08 and 0.08 < y < self.field.width - 0.08
+              and all(math.hypot(x - o.x, y - o.y) > 0.3 for o in others)]
+        x, y = (ok or cands)[0]
+        self.stacks[name] = 0
+        self._add_floor_pile(x, y, st.th, n)
+        self._event(f'{self.field.label(name)} pushed over: {n} box(es) on the floor at ({x:.2f}, {y:.2f})')
+
+    def _lose_box(self, r, face=0):
+        """A box falls off a horizontal face, ends on the floor behind it (opposite to the travel)."""
+        if r.faces[face] <= 0 or r.vertical[face]:
+            return
+        x, y, th = self._face_drop_pose(r, face)
+        sp = math.hypot(r.vx, r.vy)
+        ux, uy = (r.vx / sp, r.vy / sp) if sp > 0.05 else (-math.cos(th - math.pi / 2), -math.sin(th - math.pi / 2))
+        x = min(max(x - 0.5 * ux, 0.1), self.field.length - 0.1)
+        y = min(max(y - 0.5 * uy, 0.1), self.field.width - 0.1)
+        r.faces[face] -= 1
+        self._add_floor_pile(x, y, th, 1)
+        self._load_event('box_lost', face, r.faces[face])
+        self._event(f'{r.name} lost a box from face {face} at ({x:.2f}, {y:.2f})')
+
+    def _transit_loss(self, dt):
+        r = self.robots['us']
+        if (self.p_transit > 0 and self.running and r.faces[0] > 0 and math.hypot(r.vx, r.vy) > 0.05
+                and self.loss_rng.random() < self.p_transit * dt):
+            self._lose_box(r, 0)
+
+    # ---------------------------------------------------------------- sensors
+    def _load_event(self, kind, face, count, spot=''):
+        self._load_seq += 1
+        self.load_events.append({'seq': self._load_seq, 'kind': kind, 'face': int(face), 'count': int(count),
+                                 'spot': spot, 't': round(self.match_time, 2)})
+        del self.load_events[:-20]
+
+    def _sensor_event(self, event, arg):
+        self._sens_seq = (self._sens_seq + 1) % 256
+        self._sens_total += 1
+        self.sensor_events.append({'event': event, 'arg': arg, 'seq': self._sens_seq, 'n': self._sens_total})
+        del self.sensor_events[:-20]
+
+    def update_sensors(self, name='us'):
+        """Spot states of the VL53 fields: a stack whose centre is within +-vl53_half_angle_deg of a
+        face normal, vl53_min..vl53_max m from that face, is seen now (true count, true pose). Unseen
+        spots keep their last state (no line of sight needed for now)."""
+        T = self.tool
+        lo, hi = float(T.get('vl53_min_m', 0.30)), float(T.get('vl53_max_m', 2.0))
+        half = math.radians(float(T.get('vl53_half_angle_deg', 30.0)))
+        r = self.robots[name]
+        frames = [self.face_frame(r, f) for f in range(len(r.faces))]
+        for i, sname in enumerate(SPOT_NAMES):
+            st = self.field.stack(sname)
+            sp = self.sens_spots[sname]
+            if not any(lo <= math.hypot(st.x - c[0], st.y - c[1]) <= hi
+                       and abs(wrap(math.atan2(st.y - c[1], st.x - c[0]) - math.atan2(n[1], n[0]))) <= half
+                       for c, n in frames):
+                continue
+            true, prev = self.stacks[sname], sp['state']
+            if true <= 0:
+                if S_PENDING < prev < S_PICKED:
+                    self._sensor_event(EV_SPOT_EMPTIED, i)       # emptied by someone, not by our pick
+                sp['state'] = S_EMPTY
+            else:
+                if prev == S_PICKED:
+                    sp['reappeared'] = True
+                sp['state'] = S_PENDING + min(true, 3)
+            sp['seen'] = self.time
+
+    def spot_states(self):
+        """/sensors/spots content: one dict per spot (index order)."""
+        out = []
+        for i, sname in enumerate(SPOT_NAMES):
+            st, sp = self.field.stack(sname), self.sens_spots[sname]
+            age = self.time - sp['seen'] if sp['seen'] >= 0 else -1.0
+            out.append({'index': i, 'name': sname, 'label': st.label, 'state': sp['state'],
+                        'reappeared': sp['reappeared'], 'x': st.x, 'y': st.y, 'yaw': st.th % math.pi,
+                        'age_s': -1.0 if age > 25.4 else age})
+        return out
+
+    def free_boxes(self, name='us'):
+        """/sensors/free_boxes content: boxes lying outside the pick spots and our own castle - floor piles
+        (regrips, lost or pushed-over boxes) and the piles in the opponent's drop zones."""
+        r = self.robots[name]
+        out = []
+        for fname, (x, y, th, n) in self.floor_piles.items():
+            if n > 0 and not self.field.in_castle(r.team, x, y):
+                out.append({'id': int(fname[5:]) % 100, 'in_opponent_zone': self.field.in_castle(other_team(r.team), x, y),
+                            'state': S_PENDING + min(n, 3), 'x': x, 'y': y, 'yaw': th % math.pi, 'age_s': 0.0})
+        for k, (sname, sz) in enumerate(self._steal_zone.items()):
+            if self.field.zone(sz).team != r.team and self.stacks[sname] > 0:
+                x, y, th = self.pile_pose.get(sz) or (self.field.zone(sz).x, self.field.zone(sz).y, self.field.zone(sz).th)
+                out.append({'id': 100 + k, 'in_opponent_zone': True, 'state': S_PENDING + min(self.stacks[sname], 3),
+                            'x': x, 'y': y, 'yaw': th % math.pi, 'age_s': 0.0})
+        return out
+
+    def load_state(self, name='us'):
+        """/robot/load content (the face_tool_node's JSON), from ground truth."""
+        r = self.robots[name]
+        busy = {r.action.face} if r.action is not None else set()
+        if r.flip_action is not None:
+            busy.add(r.flip_action.face)
+        door = 'done' if r.door_used else ('posts_down' if r.door_zone else 'none')
+        return {'door': door, 'flip_back_pending': False,
+                'faces': [{'face': f, 'count': r.faces[f], 'vertical': r.vertical[f],
+                           'slots': list(r.vertical_slots[f]), 'health': 'ok', 'busy': f in busy,
+                           'uncertain': False} for f in range(len(r.faces))],
+                'events': [dict(e) for e in self.load_events]}
 
     # ------------------------------------------------------------------ lidar
     def scan(self, name):

@@ -24,6 +24,11 @@ class CANBridge : public rclcpp::Node
 public:
     CANBridge() : Node("can_bridge")
     {
+        sensor_rx_min_ = declare_parameter<int>("sensor_rx_id_min", 0x180);
+        sensor_rx_max_ = declare_parameter<int>("sensor_rx_id_max", 0x1CF);
+        ungated_tx_min_ = declare_parameter<int>("ungated_tx_id_min", 0x100);
+        ungated_tx_max_ = declare_parameter<int>("ungated_tx_id_max", 0x102);
+
         init_can();
         init_motors();
 
@@ -32,11 +37,13 @@ public:
             std::bind(&CANBridge::cmd_callback, this, std::placeholders::_1));
 
         can_tx_sub_ = create_subscription<can_interface::msg::CanFrame>(
-            "/can_tx", 10,
+            "/can_tx", 100,
             std::bind(&CANBridge::can_tx_callback, this, std::placeholders::_1));
 
         can_rx_pub_ = create_publisher<can_interface::msg::CanFrame>(
             "/can_rx", 10);
+        sensors_rx_pub_ = create_publisher<can_interface::msg::CanFrame>(
+            "/can_rx/sensors", rclcpp::QoS(300).reliable());
 
         // TRANSIENT_LOCAL so we get the last safety state on startup if already published
         auto safety_qos = rclcpp::QoS(1).reliable().transient_local();
@@ -74,7 +81,12 @@ private:
     rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr cmd_sub_;
     rclcpp::Subscription<can_interface::msg::CanFrame>::SharedPtr can_tx_sub_;
     rclcpp::Publisher<can_interface::msg::CanFrame>::SharedPtr can_rx_pub_;
+    rclcpp::Publisher<can_interface::msg::CanFrame>::SharedPtr sensors_rx_pub_;
     rclcpp::Subscription<robot_hw_interfaces::msg::SafetyState>::SharedPtr safety_sub_;
+
+    // Sensor node (STM32) frames: received ids are forwarded on /can_rx/sensors,
+    // transmitted ids are sent even while safety is off (only motor frames are gated).
+    int sensor_rx_min_, sensor_rx_max_, ungated_tx_min_, ungated_tx_max_;
 
     // ---------------------------------------------------------------- socket --
 
@@ -235,7 +247,9 @@ private:
 
     void can_tx_callback(const can_interface::msg::CanFrame::SharedPtr msg)
     {
-        if (!safety_on_) return;
+        const bool ungated = msg->id >= ungated_tx_min_ && msg->id <= ungated_tx_max_;
+        if (!safety_on_ && !ungated) return;
+        if (msg->dlc > 8) return;
         uint8_t data[8];
         memcpy(data, msg->data.data(), msg->dlc);
         send_frame(msg->id, msg->dlc, data);
@@ -274,7 +288,16 @@ private:
             {
                 uint16_t id = frame.can_id & 0x7FF;
 
-                if (frame.data[0] == 0xF3 && frame.can_dlc >= 3)
+                if (id >= sensor_rx_min_ && id <= sensor_rx_max_)
+                {
+                    auto out = can_interface::msg::CanFrame();
+                    out.id = id;
+                    out.dlc = frame.can_dlc;
+                    for (int i = 0; i < frame.can_dlc; i++)
+                        out.data[i] = frame.data[i];
+                    sensors_rx_pub_->publish(out);
+                }
+                else if (frame.data[0] == 0xF3 && frame.can_dlc >= 3)
                 {
                     uint8_t status = frame.data[1];
                     if (status == 0x01)

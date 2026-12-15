@@ -18,6 +18,9 @@
   <depend>nav2_msgs</depend>
   <depend>action_msgs</depend>
   <depend>aruco_interfaces</depend>
+  <depend>table_sim_interfaces</depend>
+  <depend>robot_actuators</depend>
+  <depend>robot_hw_interfaces</depend>
   <depend>tf_transformations</depend>
   <depend>tf2_ros</depend>
   <depend>sllidar_ros2</depend>
@@ -45,7 +48,12 @@
   <!-- Additional packages for launch and nodes -->
   <exec_depend>motion_controller</exec_depend>
   <exec_depend>can_interface</exec_depend>
-  <exec_depend>aruco_manager</exec_depend>
+  <exec_depend>sensor_node_bridge</exec_depend>
+  <exec_depend>feetech_node</exec_depend>
+  <exec_depend>match_recorder</exec_depend>
+  <exec_depend>table_sim</exec_depend>
+  <exec_depend>aruco_localization</exec_depend>
+  <exec_depend>gpio_latte</exec_depend>
   <exec_depend>nav2_amcl</exec_depend>
 
   <test_depend>ament_lint_auto</test_depend>

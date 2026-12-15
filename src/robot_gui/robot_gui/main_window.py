@@ -133,6 +133,11 @@ class MainWindow(QMainWindow):
 
         self.latch_state_label = QLabel('Latch: Idle')
 
+        self.check_button = QPushButton('Check Actuators')
+        self.check_button.clicked.connect(self._run_actuator_check)
+        self.check_status_label = QLabel('Actuators: not checked')
+        self.check_status_label.setWordWrap(True)
+
         setup_layout.addWidget(QLabel('Team'), 0, 0)
         team_button_row = QWidget(self)
         team_button_layout = QHBoxLayout(team_button_row)
@@ -148,6 +153,8 @@ class MainWindow(QMainWindow):
         setup_layout.addWidget(self.reset_pose_button, 4, 0, 1, 2)
         setup_layout.addWidget(self.reset_odom_button, 5, 0, 1, 2)
         setup_layout.addWidget(self.latch_state_label, 6, 0, 1, 2)
+        setup_layout.addWidget(self.check_button, 7, 0, 1, 2)
+        setup_layout.addWidget(self.check_status_label, 8, 0, 1, 2)
         controls_page_layout.addWidget(setup_box)
 
         self._apply_team_selection_state()
@@ -173,25 +180,40 @@ class MainWindow(QMainWindow):
         diag_layout.setVerticalSpacing(6 if self.compact_mode else 10)
 
         self.match_active_value = QLabel('False')
-        self.current_task_value = QLabel('-')
-        self.queue_size_value = QLabel('0')
-        self.mission_status_value = QLabel('UNKNOWN')
+        self.strategy_value = QLabel('-')
+        self.recorder_value = QLabel('-')
+        self.last_action_value = QLabel('-')
         self.servo_value = QLabel('No data')
         self.pump_value = QLabel('No data')
 
         diag_layout.addWidget(QLabel('Match Active'), 0, 0)
         diag_layout.addWidget(self.match_active_value, 0, 1)
-        diag_layout.addWidget(QLabel('Current Task'), 1, 0)
-        diag_layout.addWidget(self.current_task_value, 1, 1)
-        diag_layout.addWidget(QLabel('Queue Size'), 2, 0)
-        diag_layout.addWidget(self.queue_size_value, 2, 1)
-        diag_layout.addWidget(QLabel('Mission Status'), 3, 0)
-        diag_layout.addWidget(self.mission_status_value, 3, 1)
+        diag_layout.addWidget(QLabel('Strategy'), 1, 0)
+        diag_layout.addWidget(self.strategy_value, 1, 1)
+        diag_layout.addWidget(QLabel('Recording'), 2, 0)
+        diag_layout.addWidget(self.recorder_value, 2, 1)
+        diag_layout.addWidget(QLabel('Last Action'), 3, 0)
+        diag_layout.addWidget(self.last_action_value, 3, 1)
         diag_layout.addWidget(QLabel('Servo State'), 4, 0)
         diag_layout.addWidget(self.servo_value, 4, 1)
         diag_layout.addWidget(QLabel('Pump State'), 5, 0)
         diag_layout.addWidget(self.pump_value, 5, 1)
         diagnostics_layout.addWidget(diag_box)
+
+        check_box = QGroupBox('Actuators')
+        check_layout = QVBoxLayout(check_box)
+        check_layout.setContentsMargins(10, 14, 10, 10)
+        self.diag_check_button = QPushButton('Check Actuators')
+        self.diag_check_button.clicked.connect(self._run_actuator_check)
+        self.check_summary_label = QLabel('Not run')
+        self.check_summary_label.setWordWrap(True)
+        self.check_lines_label = QLabel('')
+        self.check_lines_label.setObjectName('CheckLines')
+        self.check_lines_label.setWordWrap(True)
+        check_layout.addWidget(self.diag_check_button)
+        check_layout.addWidget(self.check_summary_label)
+        check_layout.addWidget(self.check_lines_label)
+        diagnostics_layout.addWidget(check_box)
 
         footer_frame = QFrame()
         footer_layout = QHBoxLayout(footer_frame)
@@ -241,6 +263,10 @@ class MainWindow(QMainWindow):
             QLabel#TimeValue {{
                 font-size: {time_font_size}px;
                 font-weight: 700;
+            }}
+            QLabel#CheckLines {{
+                font-family: "DejaVu Sans Mono";
+                font-size: {max(12, label_font_size - 4)}px;
             }}
             QLabel#SafetyValue {{
                 font-size: {safety_font_size}px;
@@ -311,6 +337,15 @@ class MainWindow(QMainWindow):
             if snap.safety_state != 'SAFE_ON':
                 self.feedback_label.setText(
                     f'Cannot arm Match Ready: system is not safe ({snap.safety_state}).'
+                )
+                return
+            if snap.actuator_check_running:
+                self.feedback_label.setText('Cannot arm Match Ready: actuator check running.')
+                return
+            if snap.actuator_check_ok is False:
+                self.feedback_label.setText(
+                    'Cannot arm Match Ready: last actuator check failed '
+                    f'({snap.actuator_check_summary}). Fix it and check again.'
                 )
                 return
         self.local.match_ready = not self.local.match_ready
@@ -411,6 +446,16 @@ class MainWindow(QMainWindow):
         if answer == QMessageBox.Yes:
             self.ros.call_named_service('stop_match')
 
+    def _run_actuator_check(self):
+        snap = self.ros.snapshot()
+        if snap.match_active or snap.phase not in ('SETUP', 'FINISHED'):
+            self.feedback_label.setText(f'Check actuators refused: match running ({snap.phase}).')
+            return
+        if self.local.match_ready:
+            self.feedback_label.setText('Check actuators refused: disarm Match Ready first.')
+            return
+        self.ros.run_actuator_check()
+
     def _refresh_local_labels(self):
         self.latch_state_label.setText(f'Latch: {self.local.latch_status}')
 
@@ -437,10 +482,26 @@ class MainWindow(QMainWindow):
         if snap.match_ready != self.local.match_ready:
             self.local.match_ready = snap.match_ready
             self.ready_button.setText('Match Ready: ON' if snap.match_ready else 'Match Ready: OFF')
-        self.current_task_value.setText(snap.current_task)
-        self.queue_size_value.setText(str(snap.queue_size))
-        self.mission_status_value.setText(snap.mission_status)
+        self.strategy_value.setText(snap.strategy_state)
+        self.recorder_value.setText(snap.recorder_status)
+        self.last_action_value.setText(snap.last_action)
         self.servo_value.setText(snap.servo_summary)
         self.pump_value.setText(snap.pump_summary)
         self.feedback_label.setText(snap.service_feedback)
         self.diagnostics_feedback_label.setText(snap.service_feedback)
+
+        if snap.actuator_check_running:
+            text, color = 'Actuators: checking...', '#8a6a00'
+        elif snap.actuator_check_ok is None:
+            text, color = f'Actuators: {snap.actuator_check_summary}', '#8a6a00'
+        elif snap.actuator_check_ok:
+            text, color = f'Actuators OK: {snap.actuator_check_summary}', '#1f7a2a'
+        else:
+            text, color = f'Actuators FAILED: {snap.actuator_check_summary}', '#a10f0f'
+        for label in (self.check_status_label, self.check_summary_label):
+            label.setText(text)
+            label.setStyleSheet(f'color: {color}; font-weight: 700;')
+        self.check_lines_label.setText('\n'.join(snap.actuator_check_lines))
+        idle = not snap.actuator_check_running
+        self.check_button.setEnabled(idle)
+        self.diag_check_button.setEnabled(idle)

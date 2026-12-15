@@ -6,26 +6,9 @@ feetech_node:
 
     # Timing
     servo_state_hz: 20.0
-    safety_timeout_sec: 0.5
-    discovery_delay_ms: 500      # wait after SAFE_ON before scanning starts
-    per_servo_delay_ms: 150      # stagger between each servo's init ping
+    safety_timeout_sec: 2.0            # hardware cuts power instantly; software only needs a clean reset
+    discovery_delay_ms: 500      # wait after SAFE_ON before initializing servos
+    per_servo_delay_ms: 150      # stagger between servos
 
-    # Servo IDs to manage (set servo_id_N: -1 to disable that slot)
-    servo_id_0: 1
-    servo_id_1: 2
-    servo_id_2: 3
-    servo_id_3: 4
-    servo_id_4: -1
-    servo_id_5: -1
-    servo_id_6: -1
-    servo_id_7: -1
-
-    # Gripper → servo mapping (gripper_G_servo_id: S)
-    gripper_0_servo_id: 1
-    gripper_1_servo_id: 2
-    gripper_2_servo_id: 3
-    gripper_3_servo_id: 4
-    gripper_4_servo_id: -1
-    gripper_5_servo_id: -1
-    gripper_6_servo_id: -1
-    gripper_7_servo_id: -1
+    # Servo IDs, limits, speed and torque: robot_actuators/config/actuators.yaml
+    mock_bus: false              # true = simulated servos, no hardware

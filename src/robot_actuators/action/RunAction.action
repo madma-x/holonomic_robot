@@ -1,0 +1,24 @@
+# Run one action from actions.yaml as an asynchronous job.
+uint8 REJECT=0        # refuse if an actuator is in use
+uint8 QUEUE=1         # wait for the actuators, in submission order
+uint8 PREEMPT=2       # stop the jobs using these actuators (their cleanup does not run)
+
+string action
+string[] args         # "face=face1"
+uint8 policy
+float32 speed_scale   # (0, 1], 0 = full speed
+---
+bool success
+uint32 job_id
+string outcome        # succeeded | failed | cancelled | preempted | safety | rejected
+string reason         # ok | empty | misaligned | blocked | hardware | timeout | conflict | invalid | not_ready | ...
+string message
+string failed_step
+float32 duration_s
+string[] events       # events emitted, e.g. clear_to_move
+---
+uint32 job_id
+string state          # queued | main | cleanup
+string step           # steps currently running
+float32 elapsed_s
+string last_event

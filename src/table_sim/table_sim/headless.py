@@ -95,7 +95,9 @@ def _goal_snapshot(brain, cmd):
 
 
 def run_match(field, sim_cfg, team, behavior, brain_spec, params, seed=0, avoid=True,
-              control_dt=0.05, record_every=0.0, verbose=False):
+              control_dt=0.05, record_every=0.0, verbose=False, sensors=True, hook=None):
+    """`sensors`: feed the brain the sensor node's data (spots, free boxes, events, /robot/load).
+    `hook(world, brain)`: called every control tick before the brain step (scripted test events)."""
     world = World(field, sim_cfg, team_us=team, seed=seed)
     opp = ScriptedOpponent(world, behavior=behavior, avoid_us=avoid, seed=seed,
                            speed_scale=float(sim_cfg.get('opponent', {}).get('speed_scale', 1.0)))
@@ -119,6 +121,7 @@ def run_match(field, sim_cfg, team, behavior, brain_spec, params, seed=0, avoid=
     frames = []
     last_scan_pts = None
     steps = int(math.ceil(field.match_duration / control_dt)) + 2
+    ev_n = 0
     for _ in range(steps):
         r = world.robots['us']
         if us_script is not None:
@@ -149,13 +152,21 @@ def run_match(field, sim_cfg, team, behavior, brain_spec, params, seed=0, avoid=
         flip_res = world.pop_result('us', flip=True)
         if flip_res is not None:
             flip_pending = (flip_res.face, flip_res.success, flip_res.count, flip_res.message)
+        if hook is not None:
+            hook(world, brain)
+        extra = {}
+        if sensors:
+            evs = [e for e in world.sensor_events if e['n'] > ev_n]
+            ev_n = world._sens_total
+            extra = dict(load=world.load_state('us'), spots=world.spot_states(),
+                         free_boxes=world.free_boxes('us'), sensor_events=evs)
         obs = mod.Observation(t=world.match_time, active=world.running, time_left=world.time_left,
                               pose=(r.x, r.y, r.th), ranges=ranges, angle_min=a_min,
                               angle_inc=inc, lidar_yaw=lidar_yaw, cam=cam,
                               tool_busy=r.action is not None, result=pending,
                               flip_busy=r.flip_action is not None, flip_result=flip_pending,
                               **({'opp_xy': (world.robots['opp'].x, world.robots['opp'].y)}
-                                 if params.get('opponent_beacon') else {}))
+                                 if params.get('opponent_beacon') else {}), **extra)
         pending, flip_pending = None, None
         cmd = brain.step(obs, control_dt)
         world.set_cmd('us', cmd.vx, cmd.vy, cmd.wz)
@@ -308,6 +319,8 @@ def main(argv=None):
                     help='.json of the last match per opponent, for replay_match '
                          '(same schema bag2frames writes, minus what only a live '
                          'run records)')
+    ap.add_argument('--no-sensors', action='store_true',
+                    help='do not feed the brain the sensor node data (spots, free boxes, /robot/load)')
     ap.add_argument('--json', default=None)
     ap.add_argument('-v', '--verbose', action='store_true')
     args = ap.parse_args(argv)
@@ -330,7 +343,7 @@ def main(argv=None):
                         and seed == args.seed + args.runs - 1)
                 res = run_match(field, sim_cfg, team, b, args.brain, params, seed=seed,
                                 avoid=not args.no_avoid, record_every=0.1 if want else 0.0,
-                                verbose=args.verbose)
+                                verbose=args.verbose, sensors=not args.no_sensors)
                 u, th = res['us'], res['them']
                 print(f"{team:6} {b:13} {seed:4d} | {u['total']:4d} {th['total']:4d} | "
                       f"{u['boxes']:5d} {u['walls']} {u['towers']} {u['doors']} {u['carried']:7d} "

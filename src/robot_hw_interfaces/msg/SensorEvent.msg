@@ -1,0 +1,14 @@
+uint8 HOLD_STARTED=1
+uint8 HOLD_LOST=2
+uint8 HELD_COUNT_CHANGED=3
+uint8 SPOT_EMPTIED=4
+uint8 BOX_REAPPEARED=5
+uint8 SENSOR_FAULT=6
+uint8 FREE_BOX_ADDED=7
+uint8 FREE_BOX_REMOVED=8
+uint8 DROP_CONFIRMED=9
+uint8 DROP_FAILED=10
+std_msgs/Header header
+uint8 event
+uint8 arg
+uint8 seq
