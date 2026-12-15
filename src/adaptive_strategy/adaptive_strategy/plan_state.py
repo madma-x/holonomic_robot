@@ -66,6 +66,9 @@ class PlanState:
     bonus: float = 0.0             # denial value REALISED: boxes the opponent would have used that we delivered
     fbonus: Tuple[float, ...] = () # per-box denial value of the stack held on each face (credited when dropped)
     head: Optional[float] = None   # robot body heading after the last pick / drop (None: unknown, no turn cost)
+    tsrc: int = -1                 # stack the flip-face load was picked from, until its first tower drop
+                                   # (rules.py tower_start: P1 -> YC1, P2 -> YC4); -1 = unknown / not applicable
+    tlast: int = -1                # zone index of the last tower dropped from this load (tsrc's), -1 = none yet
     regrip_flip: bool = False      # regripped onto the flip face: it must be flipped before it drops lying down
                                    # (a wall drops from any face - a regrip only pays for a flip; Max)
 
@@ -74,7 +77,7 @@ class PlanState:
         return (self.node, self.faces, self.vert, self.stacks, self.zbox, self.zvert,
                 self.zkind, self.door_used, self.door_zone, self.dropped, self.picked,
                 self.parked, self.dock_f, self.flip_debt, self.flip_for, self.discarded, self.stolen,
-                self.slack, round(self.bonus), round(self.risk_cost), self.regrip_flip)
+                self.slack, round(self.bonus), round(self.risk_cost), self.regrip_flip, self.tsrc, self.tlast)
 
 
 class PlanModel:
@@ -251,9 +254,9 @@ class PlanModel:
         self.regrip_risk = 2.0            # points
         self.regrip_clear = 0.30          # robot centre -> wall / stack / zone (m)
         self.regrip_castle_margin = 0.30  # robot centre -> either castle (m)
-        # Towers are a long trip (Max): go there with the other faces full. Points charged per tower
-        # drop per box missing on the non-flip faces, while the table still has a stack to pick.
-        self.tower_partial_cost = 1.0
+        # Points charged per tower drop per box missing on the non-flip faces while the table still
+        # has a stack to pick. 0 = off (Max 2026-12-15: towers are preferred whenever legal, all 4).
+        self.tower_partial_cost = 0.0
         self._regrip_ok = {}
 
     def flip_detour(self, node):
@@ -548,7 +551,7 @@ def _apply(m: PlanModel, s: PlanState, action, check_home=True, check_scen=True)
         fb = s.fbonus or (0.0,) * m.n_faces
         ns = replace(s, t=s.t + m.drop_time + m.regrip_time + m.engage + n * m.per_box,
                      faces=_set(_set(s.faces, f, 0), ff, n), fbonus=_set(_set(fb, f, 0.0), ff, fb[f]),
-                     last='regrip', dock_f=ff, risk_cost=s.risk_cost + m.regrip_risk, regrip_flip=True,
+                     last='regrip', dock_f=ff, tsrc=-1, tlast=-1, risk_cost=s.risk_cost + m.regrip_risk, regrip_flip=True,
                      head=None if s.head is None else s.head + m.face_angles[f] - m.face_angles[ff],
                      stolen=_set(s.stolen or (False,) * m.n_faces, ff, False))
         return ns if _can_finish(m, ns, check_home) else None
@@ -607,6 +610,8 @@ def _apply(m: PlanModel, s: PlanState, action, check_home=True, check_scen=True)
                      picked=s.picked + (si,), last='pick', dock_f=f, head=h1,
                      fbonus=_set(s.fbonus or (0.0,) * m.n_faces, f, _denial(m, si, arrive + m.engage)),
                      stolen=_set(s.stolen or (False,) * m.n_faces, f, bool(sz)),
+                     tsrc=si if (f == m.flip_face and not sz) else s.tsrc,
+                     tlast=-1 if f == m.flip_face else s.tlast,
                      risk_cost=s.risk_cost + m.castle_risk(si, arrive + m.engage)
                      + m.contact_risk(si, arrive + m.engage) + (m.unseen_cost if si in m.unseen else 0.0)
                      - m.opening_gain(s, si))
@@ -718,6 +723,8 @@ def _drop(m, s, zi, f, check_home):
         zbox=_set(s.zbox, zi, new_total), zvert=_set(s.zvert, zi, vcount + n if fv else vcount),
         zkind=_set(s.zkind, zi, kind), door_used=door_used, door_zone=door_zone,
         dropped=s.dropped + (zi,), last='drop', dock_f=f, flip_debt=False, flip_for=-1,
+        tsrc=(-1 if f == m.flip_face and left == 0 else s.tsrc),
+        tlast=((zi if left > 0 else -1) if f == m.flip_face and zone.shape == 'circle' else s.tlast),
         bonus=s.bonus + (s.fbonus[f] if s.fbonus else 0.0) * n,
         risk_cost=s.risk_cost + _tower_partial(m, s, zone, f),
         slack=(max(s.slack, m.steal_tower_slack)

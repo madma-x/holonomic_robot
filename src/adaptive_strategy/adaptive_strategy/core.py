@@ -438,6 +438,9 @@ class StrategyCore:
         (_sweep_from); before that, the expected start from the load's stack (P1 -> YC1, P2 -> YC4)."""
         if self._sweep_dir is not None:
             return self._sweep_dir
+        tgt = self.target_obj if self.target_kind == 'drop' else None
+        if tgt is not None and tgt.shape == 'circle':
+            return self._sweep_from(tgt)        # the zone actually started from, not the source's end
         return {'P1': 1, 'P2': -1}.get(self._flip_src, 0)
 
     def _next_circle_after(self):
@@ -510,6 +513,8 @@ class StrategyCore:
                 if hit:
                     break
             if not hit:
+                if cand != occ[0]:
+                    self.debug.say(f'{label}: sweep slot {occ[0]} would push piles, dropping slot {cand} instead')
                 return cand
         return occ[0]
 
@@ -634,6 +639,7 @@ class StrategyCore:
         self._floor_pile = None         # (x, y, th, n): our stack put on the floor by a regrip, to repick with flip_face
         self._regrip_held = False       # the flip face holds a regripped stack not flipped yet (PlanState.regrip_flip)
         self._flip_src = None           # label of the stack last picked onto the flip face (tower / slot order)
+        self._tower_last = None         # label of the last tower dropped from the standing flip-face load
         self._sweep_dir = None          # tower sweep of the current standing load, set at its first tower
         self._last_drop = None          # (zone, x, y) of our last successful drop (direct_dock_pairs)
         self._evacuating = False        # stepping out of a blocked global-costmap cell (Observation.evac)
@@ -1260,13 +1266,15 @@ class StrategyCore:
         if changed and self.target_kind == 'drop':
             self._reset_target()                    # re-plan with the new counts
 
-    def _free_box_on_the_way(self, t, skip, nxt):
-        """A loose box worth the detour on the way to `nxt` (a StackSpec or None), else None."""
+    def _free_box_on_the_way(self, t, skip, nxt, nothing_else=False):
+        """A loose box worth the detour on the way to `nxt` (a StackSpec or None), else None.
+        `nothing_else`: no pick left to do, so any loose box is worth it at any distance."""
         if not self.belief.dyn or not any(n == 0 and not v for n, v in zip(self.faces, self.vertical)):
             return None
         key = choose_free_box(self.belief.free_candidates(t, skip), self.pose[:2],
                               (nxt.x, nxt.y) if nxt is not None else None, self.free_box_max,
-                              self.free_box_detour, self.free_box_min_count, self.free_box_single_detour)
+                              self.free_box_detour, self.free_box_min_count, self.free_box_single_detour,
+                              nothing_else)
         return self.belief.dyn.get(key) if key else None
 
     def _discard_zone(self, n):
@@ -1303,7 +1311,11 @@ class StrategyCore:
                              any(c >= 0.5 for c in counts),
                              sum(self.faces[g] for g in range(len(self.faces)) if g != ff))
         if what == TOWERS:
-            z = min(circles, key=self.belief.due_order)
+            # a tower whose rule is met (YC1: Y1+Y3 built, YC4: Y2+Y4) first, then the drop_sequence order; all 4 circles count
+            need = {'C1': ('1', '3'), 'C4': ('2', '4')}
+            built = {z.label[1:] for z in self.field.team_zones(self.team) if zc.get(z.name, 0) > 0}
+            met = lambda c: all(r in built for r in need.get(c.label[1:], ()))
+            z = min(circles, key=lambda c: (not met(c), self.belief.due_order(c)))
             self.debug.say(f'door load is {n}, building towers ({z.label}) first')
             return z
         if what == DISCARD:
@@ -1625,7 +1637,7 @@ class StrategyCore:
                     self.faces[face] += count
                     self._last_kind, self._last_face = 'pick', face
                     if face == self.flip_face:
-                        self._flip_src = self.target_obj.label
+                        self._flip_src, self._tower_last = self.target_obj.label, None
                     # only at the edge stacks (P1-P4, P7-P10): the robot ends up next to the border there.
                     # P5 / P6 sit mid-table, a back-out is wasted time (Max)
                     o = self.target_obj
@@ -1680,7 +1692,17 @@ class StrategyCore:
                 if success:
                     self._last_kind, self._last_face = 'drop', face
                     self._last_drop = (self.target_obj, self.pose[0], self.pose[1])
+                    if self.target_obj.shape == 'circle':
+                        self.debug.say(f'tower drop {self.target_obj.label}: slot {self._target_slot} '
+                                       f'(slots {[int(v) for v in self.vertical_slots[face]]}), sweep '
+                                       f'{"up YC1>YC3" if self._tower_dir() > 0 else "down YC4>YC2" if self._tower_dir() < 0 else "none"}'
+                                       f', src {self._flip_src}, team {self.team}')
                     self.faces[face] -= count
+                    if face == self.flip_face:
+                        # PlanState.tsrc / tlast mirror these two
+                        self._tower_last = self.target_obj.label if (self.target_obj.shape == 'circle' and self.faces[face] > 0) else None
+                        if self.faces[face] == 0:
+                            self._flip_src = None
                     if self.faces[face] == 0:
                         self.vertical[face] = False   # mirrors world.py's own reset
                         self.vertical_slots[face] = [False, False, False]
@@ -1747,7 +1769,12 @@ class StrategyCore:
                     # _update_flip_action).
                     n = self.faces[flip_face]
                     self.vertical_slots[flip_face] = [i < n for i in range(3)]
-                    self._sweep_dir = None          # a new standing load: its first tower sets the sweep
+                    # a new standing load: its first tower sets the sweep. A circle drop already
+                    # targeted (the flip came after the target was chosen) fixes it from THAT zone -
+                    # never from the source stack's end (P1 load started at YC4 got the YC1 order).
+                    tgt = self.target_obj if self.target_kind == 'drop' else None
+                    self._sweep_dir = (self._sweep_from(tgt) if tgt is not None and tgt.shape == 'circle'
+                                       else None)
                 else:
                     self.vertical_slots[flip_face] = [False, False, False]
             if not flip_success:

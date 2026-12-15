@@ -7,6 +7,7 @@ import os
 import sys
 
 import yaml
+from dataclasses import replace as ps_replace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', '..', 'table_sim', 'test'))
@@ -82,18 +83,32 @@ def test_take_ban_lifted_when_camera_sees_it_full_and_opponent_away():
     assert st.name not in b._banned(11.1)
 
 
-def test_stuck_with_nobody_near_is_impossible_until_signature_changes():
+def test_stuck_drop_with_nobody_near_is_never_banned():
+    """Our own drop zones are never banned (Max, 2026-12-15): retry from another approach."""
     _, b = brain()
     z = b.model.zones[0]
     b.target_kind, b.target_obj, b.pose = 'drop', z, (1.5, 1.0, 0.0)    # far from the opponent (not visible)
     b.faces = [3, 0, 0]
     b._stuck_drop(obs(30.0))
     assert z.name not in b._skip_until                                   # no time ban
-    assert z.name in b._impossible_names()
-    b.faces = [3, 3, 0]                                                  # what we carry changed
-    assert z.name not in b._impossible_names()
+    assert z.name not in b._impossible_names()                           # no 'impossible' ban either
+    assert b._drop_retry_offset.get(z.name) == 1                         # next try rotates the approach
+
+
+def test_stuck_pick_with_nobody_near_is_impossible_until_signature_changes():
+    _, b = brain()
+    st = b.field.stacks[0]
+    b.target_kind, b.target_obj, b.pose = 'pick', st, (1.5, 1.0, 0.0)
+    b._spot_side = 0
     b.faces = [3, 0, 0]
-    assert z.name in b._impossible_names()                               # same signature again
+    for side in range(b._n_sides('pick', st)):
+        b._spot_side = side
+        b._stuck_pick(obs(30.0))
+    assert st.name in b._impossible_names()
+    b.faces = [3, 3, 0]                                                  # what we carry changed
+    assert st.name not in b._impossible_names()
+    b.faces = [3, 0, 0]
+    assert st.name in b._impossible_names()                              # same signature again
 
 
 def test_pick_no_stack_in_reach_zeroes_belief_without_ban():
@@ -239,3 +254,168 @@ def test_no_look_when_a_full_stack_was_just_seen():
     o = Observation(t, True, 40.0, b.pose, None, -math.pi, 0.0, math.pi, None, False, None)
     s0 = b._plan_state(o)
     assert b._maybe_look(o, s0, [('home',)], b.guard) is None
+
+
+# ------------------------------------------------------------- steal look
+def _steal_blocked_belief(b, t, p_counts):
+    """Enemy piles full and freshly seen; table stacks: label -> (count, last_seen); the rest empty and seen."""
+    for st in b.field.stacks:
+        if st.steal_zone:
+            b.belief._count[st.name], b.belief._last_seen[st.name] = (3.0 if st.steal_zone.startswith('B') else 0.0), t - 1.0
+        else:
+            c, seen = p_counts.get(st.label, (0.0, t - 1.0))
+            b.belief._count[st.name], b.belief._last_seen[st.name] = c, seen
+
+
+def test_steal_look_at_uncertain_blocking_stack():
+    w, b = brain()
+    t = 40.0
+    _steal_blocked_belief(b, t, {'P1': (3.0, 5.0)})          # P1 believed full, last seen long ago
+    b.pose = (1.5, 1.0, 0.0)
+    o = Observation(t, True, 85.0 - t, b.pose, None, -math.pi, 0.0, math.pi, None, False, None)
+    s0 = b._plan_state(o)
+    vp = b._maybe_look(o, s0, [('home',)], b.guard)
+    assert vp is not None, 'should go and look at P1'
+    p1 = next(s.name for s in b.field.stacks if s.label == 'P1')
+    assert p1 in b._look['names']
+    r = w.robots['us']
+    r.x, r.y, r.th = vp
+    assert p1 in w.camera_view('us')
+    # the look ends when the camera reads it empty, and the steal is then allowed by the guard
+    b.target_kind = 'look'
+    b.belief.on_camera({p1: 0}, t + 0.5)
+    o2 = Observation(t + 0.5, True, 84.5 - t, vp, None, -math.pi, 0.0, math.pi, {p1: 0}, False, None)
+    b.pose = vp
+    b._look_step(o2, 0.05)
+    assert b._look is None
+    assert b._steal_look_targets(o2) == []
+    s1 = b._plan_state(o2)
+    i_steal = next(i for i, st in enumerate(b.model.stacks) if st.steal_zone and st.steal_zone.startswith('B'))
+    assert b.guard(s1, ('pick', i_steal, 0))
+
+
+def test_no_steal_look_when_blocker_confirmed_empty_or_full_or_no_time():
+    w, b = brain()
+    b.pose = (1.5, 1.0, 0.0)
+    t = 40.0
+    mk = lambda tt: Observation(tt, True, 85.0 - tt, b.pose, None, -math.pi, 0.0, math.pi, None, False, None)  # noqa: E731
+    _steal_blocked_belief(b, t, {})                           # every P seen empty: nothing to look at
+    assert b._maybe_look(mk(t), b._plan_state(mk(t)), [('home',)], b.guard) is None
+    assert b._steal_look_targets(mk(t)) == []
+    _steal_blocked_belief(b, t, {'P1': (3.0, t - 2.0)})       # P1 freshly seen full: the plan picks it
+    assert b._steal_look_targets(mk(t)) == []
+    _steal_blocked_belief(b, 70.0, {'P1': (3.0, 5.0)})        # uncertain, but 15 s left: no time
+    assert b._maybe_look(mk(70.0), b._plan_state(mk(70.0)), [('home',)], b.guard) is None
+    _steal_blocked_belief(b, 10.0, {'P1': (3.0, 1.0)})        # too early in the match
+    assert b._steal_look_targets(mk(10.0)) == []
+
+
+def test_parked_robot_with_uncertain_blocker_goes_to_look():
+    w, b = brain()
+    t = 40.0
+    _steal_blocked_belief(b, t, {'P1': (3.0, 5.0)})
+    b.pose = (0.25, 1.0, 0.0)
+    b.target_kind = 'home'
+    o = Observation(t, True, 85.0 - t, b.pose, None, -math.pi, 0.0, math.pi, None, False, None)
+    b._last_plan_t = t - 5.0
+    b._plan_sig = b._obs_sig(o)                               # nothing changed since the last plan
+    assert b._watch_home(o) is True
+    assert b._pending is not None and b._pending[0] == 'look'
+
+
+# ----------------------------------------------------------------- loose boxes
+def _free_box(b, x, y, t=10.0):
+    b.belief.on_free_boxes([{'id': 7, 'in_opponent_zone': False, 'state': 3, 'x': x, 'y': y, 'yaw': 0.0, 'age_s': 0.0}], t)
+    return b.belief.dyn['fb7']
+
+
+def test_loose_box_nothing_else_far_single():
+    """With no pick left in the plan a single far box is picked (any distance); with a pick left the old
+    rule applies; too little time left -> not picked."""
+    _, b = brain()
+    b.pose = (0.3, 1.0, 0.0)
+    box = _free_box(b, 2.7, 1.8)                          # ~2.5 m away, single box
+    st = next(i for i, s in enumerate(b.model.stacks) if not s.steal_zone)
+    home = [('home',)]
+    assert b._loose_box(obs(30.0), [('pick', st, 1)]) is None             # a pick is left: single box far -> no
+    assert b._loose_box(obs(30.0), home) is box                          # nothing else: yes
+    assert b._loose_box(obs(30.0), []) is box
+    assert b._loose_box(obs(30.0), [('drop', 0, 0)]) is box              # drops left but no pick: still nothing else
+    box2 = b.belief.dyn['fb7']                            # same box, now seen close by
+    _free_box(b, 0.9, 1.3, 64.0)
+    assert b._loose_box(obs(64.0), home) is box2                         # 21 s left: no 25 s cut-off, time is enough
+    assert b._loose_box(obs(64.0), [('pick', st, 1)]) is None            # ...but with a pick left the cut-off stays
+    _free_box(b, 2.7, 1.8, 80.0)                                         # seen again, far away
+    late = b._loose_box(obs(80.0), home)                                 # 5 s left: no time to pick, drop and get home
+    assert late is None
+    assert b._skip_until.get('fb7', 0) > 80.0
+
+
+# ------------------------------------------------------------- tower sweep (Max: never back over a standing box)
+def _team_brain(team):
+    w = ts.make_world()
+    with open(os.path.join(ts.CFG, 'sim.yaml')) as fh:
+        sim = yaml.safe_load(fh)
+    return PlannerBrain(w.field, team, params(), sim_cfg=sim)
+
+
+def test_guard_tower_start_pure():
+    """Rule only (no unlock rules): refuses the wrong end, allows the right one, both teams."""
+    from adaptive_strategy.rules import build_guard
+    for team in ('yellow', 'blue'):
+        b = _team_brain(team)
+        m, ff = b.model, b.model.flip_face
+        g = build_guard(m, [{'tower_start': {'P1': 'YC1', 'P2': 'YC4'}}])
+        yc = {l[-1]: i for i, l in enumerate(m.zone_label) if l[-2] == 'C'}
+        lab = {s.label: i for i, s in enumerate(m.stacks)}
+        s = ps_replace(m.initial_state(), tsrc=lab['P1'])
+        assert not g(s, ('drop', yc['4'], ff)) and g(s, ('drop', yc['1'], ff)) and g(s, ('drop', yc['3'], ff)) is False
+        s = ps_replace(s, tsrc=lab['P2'])
+        assert not g(s, ('drop', yc['1'], ff)) and g(s, ('drop', yc['4'], ff))
+        s1 = ps_replace(ps_replace(s, tsrc=lab['P1']), tlast=yc['1'])      # YC1 down: only further up the sweep
+        assert g(s1, ('drop', yc['2'], ff)) and not g(s1, ('drop', yc['3'], ff)) and not g(s1, ('drop', yc['4'], ff))
+        s4 = ps_replace(s, tlast=yc['4'])                                    # P2 load, YC4 down: YC3, YC2 only
+        assert g(s4, ('drop', yc['3'], ff)) and not g(s4, ('drop', yc['2'], ff)) and not g(s4, ('drop', yc['1'], ff))
+        s = ps_replace(s, tsrc=lab['P3'])                       # other stacks: today's rules
+        assert g(s, ('drop', yc['1'], ff)) and g(s, ('drop', yc['4'], ff))
+        s = ps_replace(s, tsrc=-1)
+        assert g(s, ('drop', yc['1'], ff)) and g(s, ('drop', yc['4'], ff))
+
+
+class _Z:
+    def __init__(self, label):
+        self.label, self.shape = label, 'circle'
+
+
+def test_slot_order_follows_zone_started_from():
+    for team, pre in (('yellow', 'Y'), ('blue', 'B')):
+        b = _team_brain(team)
+        b.target_kind = 'drop'
+        for src in ('P1', 'P2'):                                # load from either end: the ZONE decides
+            b._flip_src, b._sweep_dir = src, None
+            b._incumbent = []
+            b.target_obj = _Z(pre + 'C4')
+            down = b._slot_pref()
+            b.target_obj = _Z(pre + 'C1')
+            b._sweep_dir = None
+            up = b._slot_pref()
+            assert down[0] != up[0] and down == up[::-1], (team, src)
+            assert down[0] == (2 if team == 'yellow' else 0), (team, src, down)   # YC4: left box first
+            assert up[0] == (0 if team == 'yellow' else 2), (team, src, up)        # YC1: right box first
+
+
+def test_p1_load_plans_towers_from_yc1():
+    """Owner's sim: P1 on the flip face, Y1-Y4 built, P1/P2 picked -> towers start at YC1 and sweep up."""
+    from adaptive_strategy.planner import plan
+    for team in ('yellow', 'blue'):
+        b = _team_brain(team)
+        m, ff = b.model, b.model.flip_face
+        lab = {s.label: i for i, s in enumerate(m.stacks)}
+        base = m.initial_state()
+        dropped = tuple(i for i, l in enumerate(m.zone_label) if l[-1] in '1234' and l[-2] != 'C')
+        s = ps_replace(base, t=30.0, node=m.stack_nodes[lab['P1']], faces=tuple(3 if f == ff else 0 for f in range(len(base.faces))),
+                       dropped=dropped, picked=(lab['P1'], lab['P2']), tsrc=lab['P1'],
+                       zbox=tuple(3 if i in dropped else 0 for i in range(len(m.zones))))
+        acts, _ = plan(m, s, b.guard, 150, 14)
+        towers = [m.zone_label[a[1]][-3:] for a in acts if a[0] == 'drop' and m.zones[a[1]].shape == 'circle']
+        assert towers[:3] == ['YC1', 'YC2', 'YC3'] or towers[:3] == ['BC1', 'BC2', 'BC3'], (team, towers)

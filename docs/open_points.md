@@ -47,8 +47,6 @@ Everything that still holds a guessed value or waits for a decision, as of
 | — | A face marked `suspect` stays so until a reset or `set_load` | Sticky |
 | — | Sensor node: `odom_seq` source, final CAN IDs, holding thresholds `N_COVER`/`N_FREE`, which face does the holding detection, own-zone polygon vs `castle` (bitrate settled: 1 Mbit/s) | See [face0_pick_and_load_plan.md](face0_pick_and_load_plan.md) §7 |
 | — | No pump-elevator raise after a face 0 pick: confirm with real boxes | Elevator stays at pick height until a flip |
-| G3 | Door load below 3, a stack of 3 exists, no usable discard dock: what to do with the short load? | Policy returns KEEP: the door is given up or the robot waits |
-| G5 | `PlannerBrain` allows the 2-box pile in the last `short_pile_late_s` (20 s) even while boxes remain: keep or remove? | Kept (added without being asked) |
 
 ## Strategy gaps (door fallback, free boxes)
 
@@ -57,11 +55,8 @@ boxes status". To fix:
 
 | # | Gap | Where |
 |---|---|---|
-| G1 | All 4 towers not preferred; YC4 rarely reached | `core.py` `_short_door_load`, planner tower value / `tower_partial_cost` |
-| G2 | Tower fallback all or nothing (2 boxes, 1 free circle → no tower) | `fallback_policy.door_fallback` |
-| G4 | A last single box is ignored (0.15 m rule, planner skips free boxes in the last 25 s) | `fallback_policy.free_box_worth`, `planner_brain._loose_box` |
 | G6 | Short pile in Y5 never run (final-zone code) | `core.py` SHORT_PILE branch |
-| G7 | Rules brain's tower fallback ignores the YC drop rules | `core.py` `_short_door_load` |
+| G7 | Rules brain's tower fallback ignores the YC drop rules. Rules brain only, not needed: its own target choice is unused | `core.py` `_short_door_load` |
 
 ## Not built or not verified yet
 
@@ -82,6 +77,8 @@ boxes status". To fix:
   posts + lid model.
 - **Strategy tests:** 3 `adaptive_strategy` tests fail in `test_plan_state`
   (random walks, rules guard, regrip model). They fail without this work too.
+  `test_bans::test_parked_at_home_replans_and_switches_away` fails on some runs: the
+  search, run from home, keeps "stay home" (P(>=50) = 0). It failed before this work too.
 - **Door fallback and free boxes:** unit-tested only, never run in a headless or RViz match.
 - **`rp2040_bridge` CPU:** about 12 % in the container, to measure on the Iota.
 - **Small-robot detection** (VL53L8CX after 85 s): Max's later work, out of

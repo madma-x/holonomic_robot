@@ -150,10 +150,12 @@ face 0 (parameter `holding_face`).
    otherwise the nominal spot.
 4. **Free boxes** (sensor only, nothing invented). Lying boxes `BOX_1..3` in the opponent's zones set the
    steal piles' count (from the state) and their docking pose (measured pose, age < 2 s). Loose boxes elsewhere
-   (dropped or lost by the opponent or by us) are picked opportunistically, on the way only: detour at most
-   `free_box_detour_m` (0.4) AND at least `free_box_min_count` (2) boxes; a single box only below
-   `free_box_single_detour_m` (0.15). `STANDING` boxes are not picked. Pure filter:
-   `fallback_policy.free_box_worth` / `choose_free_box`.
+   (dropped or lost by the opponent or by us) are picked opportunistically, on the way only, while other picks
+   remain: detour at most `free_box_detour_m` (0.4) AND at least `free_box_min_count` (2) boxes; a single box
+   only below `free_box_single_detour_m` (0.15). When nothing else is left to pick (no pick action in the plan:
+   no stack or steal pile believed available) a single loose box is always worth it, at any distance: the
+   robot is then free to go and steal from the enemy drop zones (Max, 2026-12-15). `STANDING` boxes are not
+   picked. Pure filter: `fallback_policy.free_box_worth` / `choose_free_box` (`nothing_else=True`).
 5. **Lost or unpicked boxes:** the load correction lowers the face count. Where the boxes
    went is not guessed: if they are still pickable, they appear as a free box or a spot
    state, and the existing pick choice may go for them.
@@ -164,9 +166,12 @@ face 0 (parameter `holding_face`).
       robot mostly builds 3 towers, and 4 circle zones exist).
    2. No tower possible and a fresh stack of 3 is believed available (stacks, steal piles, loose boxes):
       discard the short load at a discard dock (next to a built wall), then pick the 3-stack for the door.
-   3. A 2-box pile instead of the door (horizontal, in the planned door zone) ONLY when no box is believed
-      available anywhere AND the other faces are empty. If another face holds boxes, those are used by the
-      existing logic, no short pile.
+   3. Otherwise (Max, 2026-12-15) the short load becomes a wall of 1 or 2 boxes in a free rect (wall) zone
+      or goes to a discard zone, so face 0 is free to pick a fresh stack of 3 for the door. It is never put
+      in the planned door zone while the door is possible (3 boxes for it on face 0 or a stack of 3, time
+      left > `DOOR_MIN_TIME`, door zone free and door not used). When the door is not possible any more the
+      door zone is a wall like any other. The planner chooses between tower, wall and discard by points
+      (`PlannerBrain` guard + `planner.door_possible`). The rules brain keeps `door_fallback` as it was.
 
    What is built and what is still missing against these rules: the status section of §6 below.
 7. **Failed drop:** retry once at the same zone if the boxes are still held, then re-plan.
@@ -238,55 +243,55 @@ face 0 (parameter `holding_face`).
   discard dock and `_free_box_on_the_way` applies the free-box filter.
 - `PlannerBrain` (the default brain on the robot):
   - The search already chooses between towers and a discard by itself.
-  - The guard refuses a short pile of the door face while a stack of 3 exists or another face holds boxes.
-  - `_loose_box` swaps in a free box as the plan's next target when it is worth the detour.
+  - The guard only refuses a short flat load of the door face in the door zone while `planner.door_possible`
+    holds; walls of 1-2 boxes elsewhere and discards are free.
+  - `_loose_box` swaps in a free box as the plan's next target when it is worth the detour; with no pick left in
+    the plan it takes any loose box if pick + drop + home still fit (`_loose_box_fits`).
+  - The plan potential (`planner._unlockable_circles`) only counts a free circle whose drop rules are met or
+    can still be met in the time left (see "Tower potential" below).
 - Parameters in `strategy.yaml`: `free_box_detour_m` 0.4, `free_box_min_count` 2,
-  `free_box_single_detour_m` 0.15, `free_box_max_m` 2.5 and `short_pile_late_s` 20.
+  `free_box_single_detour_m` 0.15 and `free_box_max_m` 2.5 (`short_pile_late_s` removed).
 - Not run in a headless or RViz match (owner's decision: code review against the rules only).
-  `adaptive_strategy` tests: 29 pass, and 3 `test_plan_state` tests fail, as they did before this work.
+  `adaptive_strategy` tests: 35 pass, and 3 `test_plan_state` tests fail, as they did before this work.
 
 **Gaps against the rules.**
 
-1. **All 4 towers are not preferred.**
-   - *Rules brain:* the tower branch takes one circle, the first one in `drop_sequence`
-     (`min(circles, key=due_order)`). Nothing aims at filling YC1-YC4.
-   - *Planner:* towers come only from the search score: each free circle is worth `plan_pot_tower_w`
-     (0.7) of 6 points, and each tower drop costs `tower_partial_cost` while the other faces still have room.
-   - *Effect:* towers are pushed late, and the 4th one (YC4) is rarely reached. YC4 needs Y2 and Y4 dropped
-     and P2 picked, so it has to be planned for early.
-   - *Fix:* raise the tower value and/or lower `tower_partial_cost` for flip-face loads, and order the
-     tower drops so that YC4's conditions are met.
-2. **Towers are all or nothing.**
-   - *Where:* `door_fallback` returns TOWERS only when `free_towers >= n_short`.
-   - *Effect:* with 2 boxes and 1 free circle, it goes to the discard (or KEEP) instead of building that
-     tower and then handling the last box.
-   - *Fix:* return TOWERS as soon as 1 circle is free. The leftover box then goes through the fallback
-     again, with `n_short` = 1.
-3. **A stack of 3 exists but no discard dock is usable.**
-   - *Where:* `_discard_zone` needs a full built wall with a discard dock, and the circles next to that
-     dock must be built or not wanted.
-   - *Effect:* early in the match there is usually no such wall, so the policy returns KEEP. The old logic
-     then gives the door up or waits.
-   - *Decision needed:* what to do with the short load in that case. Options: keep carrying it and pick
-     the 3-stack onto another face, drop it as a plain partial pile in a free rect zone that is not the
-     door zone, or wait for a wall.
-4. **A last single box is ignored.**
-   - *Where:* a single box is only worth it below a 0.15 m detour. When drops are still planned, the detour
-     to the next drop zone counts, so a box that is the last one available is skipped.
-   - *Planner too:* it also skips free boxes in the last 25 s (`time_left < 25.0`) and when the plan has
-     no pick, drop or discard left.
-   - *Both brains:* a free box only goes onto an empty, horizontal face.
-   - *Fix:* when no other box is believed available, drop the 0.15 m rule and accept any single box
-     within `free_box_detour_m`.
-5. **A rule nobody asked for.** The planner allows the 2-box pile anyway in the last
-   `short_pile_late_s` (20 s) of the match, even while a stack of 3 exists or another face holds boxes.
-   Keep it or remove it: Max to decide.
+1. **All 4 towers are not preferred: DONE (2026-12-15).**
+   - *Planner:* `tower_partial_cost` 1.0 -> 0.0 (no penalty on tower drops; default also 0 in `plan_state.py` and
+     `planner_brain.py`) and `plan_pot_tower_w` 0.7 -> 1.0 (every free circle, YC4 too, counts fully in the beam
+     ranking). `_order_towers` needs no change: its sweep sort (`d * zone number`) and the permutation search are
+     generic over any run of circle drops, YC4 included. Tests: `test_tower_preferred_with_flip_face_load`,
+     `test_plan_reaches_four_towers` in `test/test_plan_state.py`.
+   - *Rules brain:* `_short_door_load` now picks, among all free circles, one whose rule is met first (YC1: Y1 + Y3
+     built, YC4: Y2 + Y4 built), then the `drop_sequence` order. `drop_sequence` already lists YC4 (order 8, after
+     Y2 and Y4) and `excluded_drop_zones` is empty, so the ordinary drops do reach YC4; the sequence was not changed.
+2. **Towers are all or nothing: DONE (2026-12-15).** `door_fallback` returns TOWERS as soon as `free_towers >= 1`;
+   the leftover box goes through the fallback again with `n_short` = 1 on the next re-plan (a standing face is
+   then handled by the ordinary circle drop). Test: `test_fallback_policy.py` (2 boxes, 1 free circle -> TOWERS).
+3. **A stack of 3 exists but no discard dock is usable: DONE (2026-12-15).** The planner now lets the short
+   load go to a wall of 1-2 boxes in a free non-door rect zone (guard change above); the door zone stays
+   reserved only while `door_possible`. Test: `test_short_flip_face_load_guard` in `test/test_plan_state.py`.
+4. **A last single box is ignored: DONE (2026-12-15).** `free_box_worth` / `choose_free_box` got `nothing_else`
+   (any single box, no `free_box_max_m`, no detour limit). `PlannerBrain._loose_box` uses it when the plan has
+   no pick left, also when it has no pick, drop or discard action at all, and without the 25 s cut-off.
+   Time check `_loose_box_fits`: drive to the box + pick (overhead, engage, per box) + drive to the nearest own
+   zone + drop (overhead, drop time) + drive home + `home_replan_margin_s`, from the model's travel times; if it
+   does not fit the box is skipped for 5 s. A free box still goes only onto an empty, horizontal face.
+   Tests: `test_fallback_policy.py`, `test_bans.py::test_loose_box_nothing_else_far_single`.
+5. **A rule nobody asked for: DONE (2026-12-15).** `short_pile_late_s` is removed from code and
+   `strategy.yaml`; "door not possible" (`planner.door_possible`) replaces the fixed 20 s.
 6. **The short pile in Y5 has never run.** The SHORT_PILE branch drops in the door zone (normally Y5,
    built from inside the castle) through the final-zone code. That path has never been executed.
-7. **The rules brain's tower fallback ignores the YC drop rules.** `_short_door_load` keeps free circles
-   that are not excluded, banned, the door zone or the final zone. It does not check `drop_rules`
-   (YC1 needs Y1 and Y3 dropped and P1 picked; YC4 needs Y2 and Y4 dropped and P2 picked); only the
-   planner's guard (`rules.py`) applies them. So it can send a short load to a locked circle.
+7. **The rules brain's tower fallback ignores the YC drop rules: not fixed.** The rules brain's own target
+   choice (`_short_door_load`) is no longer used, only `PlannerBrain` decides.
+8. **Tower potential counted locked circles: DONE (2026-12-15).** The plan potential (beam ranking only)
+   counted every free circle. `planner._unlockable_circles` now counts a circle only if the zones it needs
+   are dropped or still empty, the stacks it needs are picked by us or still on the table (a stack the opponent
+   emptied can no longer feed it, e.g. P2 gone -> no YC4), and the missing drops / picks fit in the time left
+   (`TOWER_TIME` each). YC2 / YC3 also need a neighbouring circle built or buildable. The rule tables come from
+   `rules.build_guard` (`model.zone_reqs`, `model.zone_any_reqs`). Test:
+   `test_potential_counts_only_unlockable_circles`. One difference from the guard: the guard accepts a stack
+   emptied by the opponent as "gone", the potential does not count that tower.
 
 **Older simplifications, still true.**
 - Free boxes are reported anywhere in the sim (no field-of-view limit).

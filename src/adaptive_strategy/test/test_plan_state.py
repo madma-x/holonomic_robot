@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.join(HERE, '..', '..', 'table_sim', 'test'))
 import test_scoring as ts  # noqa: E402
 from dataclasses import replace as ps_replace  # noqa: E402
 
-from adaptive_strategy.plan_state import PlanModel, apply, legal_actions, points  # noqa: E402
+from adaptive_strategy.plan_state import WALL, PlanModel, apply, legal_actions, points  # noqa: E402
 
 DOCKS = os.path.join(HERE, '..', 'config', 'dock_poses.json')
 
@@ -133,6 +133,113 @@ def test_timing():
     for _ in range(200):
         legal_actions(m, s)
     print(f'legal_actions (warm): {(time.time()-t0)/200*1e6:.0f} us/call')
+
+
+def test_short_flip_face_load_guard():
+    """Short flat load on face 0 (Max 2026-12-15): a wall of 1-2 boxes in a non-door rect zone is fine; the
+    door zone only once the door is out of reach."""
+    from adaptive_strategy.planner_brain import PlannerBrain
+    from adaptive_strategy.planner import DOOR_MIN_TIME
+    import yaml
+    w = ts.make_world()
+    with open(os.path.join(ts.CFG, 'sim.yaml')) as fh:
+        sim = yaml.safe_load(fh)
+    from table_sim import headless
+    params = headless.load_params(os.path.join(HERE, '..', 'config', 'strategy.yaml'))
+    b = PlannerBrain(w.field, 'yellow', params, sim_cfg=sim)
+    m = b.model
+    assert 'short_pile_late_s' not in params
+    zi = {m.zone_label[i]: i for i in range(len(m.zones))}
+    ff = m.flip_face
+    faces = tuple(2 if f == ff else 0 for f in range(m.n_faces))
+    s0 = m.initial_state()
+    zb, zk = list(s0.zbox), list(s0.zkind)
+    for z in ('Y1', 'Y3'):                      # Y1 -> Y3 built: then every other wall is free to drop
+        zb[zi[z]], zk[zi[z]] = 3, WALL
+    s = ps_replace(s0, t=30.0, faces=faces, node='start', zbox=tuple(zb), zkind=tuple(zk),
+                   dropped=(zi['Y1'], zi['Y3']))
+    assert any(c >= m.capacity for c in s.stacks)
+    # wall of 2 in a free non-door rect zone: allowed, even with a stack of 3 left and boxes on another face
+    assert b.guard(s, ('drop', zi['Y2'], ff)) is not False
+    s_oth = ps_replace(s, faces=_set_tuple(faces, (ff + 1) % m.n_faces, 3))
+    assert b.guard(s_oth, ('drop', zi['Y2'], ff)) is not False
+    # door zone: refused while the door is possible (a stack of 3 left, time left)
+    assert not b.guard(s, ('drop', zi['Y5'], ff))
+    # allowed once it is not: no stack of 3 ...
+    s_nostack = ps_replace(s, stacks=tuple(0 for _ in s.stacks))
+    assert b.guard(s_nostack, ('drop', zi['Y5'], ff)) is not False
+    # ... or no time (<= DOOR_MIN_TIME left) ...
+    s_late = ps_replace(s, t=m.duration - DOOR_MIN_TIME + 1.0)
+    assert b.guard(s_late, ('drop', zi['Y5'], ff)) is not False
+    # ... or the door was already built
+    assert b.guard(ps_replace(s, door_used=True), ('drop', zi['Y5'], ff)) is not False
+
+
+def test_standing_leftover_guard_and_yc2_closes_y3():
+    """2026-12-15 match: a standing leftover box went into the door zone Y5 while the door was possible,
+    and YC2 was refused (Y3 never built) so it was not a tower. Door zone reserved for any short flip-face
+    load; YC2 needs no Y3 first, but Y3 is closed once YC2 holds a box."""
+    from adaptive_strategy.planner_brain import PlannerBrain
+    from adaptive_strategy.planner import DOOR_MIN_TIME
+    from table_sim import headless
+    w = ts.make_world()
+    with open(os.path.join(ts.CFG, 'sim.yaml')) as fh:
+        sim = yaml.safe_load(fh)
+    params = headless.load_params(os.path.join(HERE, '..', 'config', 'strategy.yaml'))
+    b = PlannerBrain(w.field, 'yellow', params, sim_cfg=sim)
+    m = b.model
+    zi = {m.zone_label[i]: i for i in range(len(m.zones))}
+    ff = m.flip_face
+    s0 = m.initial_state()
+    faces = tuple(1 if f == ff else 0 for f in range(m.n_faces))
+    vert = tuple(f == ff for f in range(m.n_faces))
+    zb, zk = list(s0.zbox), list(s0.zkind)
+    for z in ('Y2', 'Y4'):
+        zb[zi[z]], zk[zi[z]] = 3, WALL
+    s = ps_replace(s0, t=40.0, faces=faces, vert=vert, node='start', zbox=tuple(zb), zkind=tuple(zk),
+                   dropped=(zi['Y2'], zi['Y4']))
+    assert any(c >= m.capacity for c in s.stacks)
+    assert not b.guard(s, ('drop', zi['Y5'], ff))                       # standing box, door possible: refused
+    assert b.guard(ps_replace(s, stacks=tuple(0 for _ in s.stacks)), ('drop', zi['Y5'], ff)) is not False
+    assert b.guard(ps_replace(s, t=m.duration - DOOR_MIN_TIME + 1.0), ('drop', zi['Y5'], ff)) is not False
+    # YC2 / YC3 only once Y1 and Y3 are built (Max, 2026-12-15; the 'closes: Y3' relaxation is reverted)
+    lab = {st.label: i for i, st in enumerate(m.stacks)}
+    zb[zi['YC4']] = 1
+    sc = ps_replace(s, zbox=tuple(zb), dropped=s.dropped + (zi['YC4'],), picked=(lab['P2'],),
+                    tsrc=lab['P2'], tlast=zi['YC4'])
+    assert b.guard(sc, ('drop', zi['YC3'], ff)) is False                # Y1, Y3 not built: refused
+    for z in ('Y1', 'Y3'):
+        zb[zi[z]] = 3
+    ok = ps_replace(sc, zbox=tuple(zb), dropped=sc.dropped + (zi['Y1'], zi['Y3']))
+    assert b.guard(ok, ('drop', zi['YC3'], ff)) is not False            # Y1 + Y3 built: allowed
+    late = ps_replace(sc, t=m.duration - 20.0)                           # 20 s < 2 walls x 12 s: no time for them
+    assert b.guard(late, ('drop', zi['YC3'], ff)) is not False          # waived
+
+
+def test_potential_counts_only_unlockable_circles():
+    from adaptive_strategy import planner as pl
+    _params, m, g = _planner_setup()          # builds the guard: stores the unlock rules on the model
+    zi = {m.zone_label[i]: i for i in range(len(m.zones))}
+    lab = {st.label: i for i, st in enumerate(m.stacks)}
+    s0 = m.initial_state()
+    zb, zk = list(s0.zbox), list(s0.zkind)
+    for z in ('Y2', 'Y4'):
+        zb[zi[z]], zk[zi[z]] = 3, WALL
+    base = ps_replace(s0, t=20.0, zbox=tuple(zb), zkind=tuple(zk), dropped=(zi['Y2'], zi['Y4']))
+    gone = ps_replace(base, stacks=tuple(0 if i == lab['P2'] else c for i, c in enumerate(base.stacks)))
+    picked = ps_replace(gone, picked=(lab['P2'],))
+    sc = m.scoring
+    w = pl.POT_TOWER_W * (sc.get('box_in_zone', 0) + sc.get('tower_bonus', 0))
+    p_ok, p_gone, p_picked = (pl._potential(m, s, 2.0, 4.0) for s in (base, gone, picked))
+    assert abs((p_ok - p_gone) - w) < 1e-6, (p_ok, p_gone)       # P2 emptied by the opponent: no YC4
+    assert abs(p_picked - p_ok) < 1e-6, (p_picked, p_ok)          # picked by us: YC4 counts again
+    # not enough time for the drops YC1 still needs (Y1, Y3, P1 pick): not counted
+    late = ps_replace(base, t=m.duration - 12.0)
+    assert pl._potential(m, late, 2.0, 4.0) < p_ok - w
+
+
+def _set_tuple(t, i, v):
+    return tuple(v if j == i else x for j, x in enumerate(t))
 
 
 if __name__ == '__main__':
@@ -363,3 +470,52 @@ if __name__ == '__main__':
     test_scenarios()
     test_scenario_updates()
     test_first_action_candidates_and_hysteresis()
+
+
+def _tower_state(m, t, faces=(3, 0, 0)):
+    """Y1-Y4 built, P1 + P2 picked (YC1 and YC4 rules met), flip face holds a standing stack, 4 circles free."""
+    from adaptive_strategy.plan_state import WALL
+    z = {l: i for i, l in enumerate(m.zone_label)}
+    lab = {st.label: i for i, st in enumerate(m.stacks)}
+    walls = ('Y1', 'Y2', 'Y3', 'Y4')
+    return ps_replace(m.initial_state(), t=t, faces=faces, vert=(True, False, False), dropped=tuple(z[d] for d in walls),
+                      picked=(lab['P1'], lab['P2']),
+                      zbox=tuple(3 if m.zone_label[i] in walls else 0 for i in range(len(m.zones))),
+                      zkind=tuple(WALL if m.zone_label[i] in walls else 0 for i in range(len(m.zones))))
+
+
+def _planner_setup():
+    """Model + guard with the tower parameters of config/strategy.yaml (Max 2026-12-15: towers preferred, all 4)."""
+    from adaptive_strategy import planner as pl
+    from adaptive_strategy.rules import build_guard
+    from table_sim import headless
+    params = headless.load_params(os.path.join(HERE, '..', 'config', 'strategy.yaml'))
+    w, m = make()
+    m.tower_partial_cost = float(params.get('tower_partial_cost', 0.0))
+    pl.POT_TOWER_W = float(params.get('plan_pot_tower_w', pl.POT_TOWER_W))
+    return params, m, build_guard(m, params['drop_rules'])
+
+
+def test_tower_preferred_with_flip_face_load():
+    from adaptive_strategy.planner import plan
+    params, m, g = _planner_setup()
+    assert params['tower_partial_cost'] == 0 and params['plan_pot_tower_w'] >= 1.0
+    s = _tower_state(m, 30.0)
+    acts, _ = plan(m, s, g, 150, 14)
+    assert acts and acts[0][0] == 'drop' and m.zones[acts[0][1]].shape == 'circle', acts[:3]   # no pick first (the old 1 pt/box tower penalty)
+    # a tower drop is legal and costs no risk points any more
+    t = apply(m, s, acts[0], g)
+    assert t is not None and t.risk_cost == s.risk_cost
+
+
+def test_plan_reaches_four_towers():
+    from adaptive_strategy.planner import plan
+    from adaptive_strategy.plan_state import TOWER
+    _params, m, g = _planner_setup()
+    for t0 in (10.0, 30.0):                       # time allows the 4th tower (extra stack + flip)
+        s = _tower_state(m, t0)
+        acts, _ = plan(m, s, g, 150, 14)
+        for a in acts:
+            s = apply(m, s, a, g)
+        assert sum(1 for k in s.zkind if k == TOWER) == 4, [(a[0], m.zone_label[a[1]] if a[0] == 'drop' else a[1:]) for a in acts]
+        assert {m.zone_label[i] for i, k in enumerate(s.zkind) if k == TOWER} == {'YC1', 'YC2', 'YC3', 'YC4'}

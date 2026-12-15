@@ -17,7 +17,7 @@ from table_sim.field import other_team  # noqa: F401  (kept for symmetry with co
 
 from .core import Command, Observation, StrategyCore, _wrap  # noqa: F401  (headless looks these up on the brain module)
 from .plan_state import NONE, TOWER, WALL, DOOR, PlanModel, PlanState, apply, points
-from .planner import plan, plan_robust
+from .planner import door_possible, door_zone_index, plan, plan_robust
 from .scenarios import ScenarioSet
 from .rules import build_guard
 from .scout import Viewpoints
@@ -93,7 +93,7 @@ class PlannerBrain(StrategyCore):
         self.model.keepout_from = float(p.get('keepout_from_s', 20.0))
         self.model.scen_p = float(p.get('pick_block_p', 0.85))
         self.model.crowded_pick_s = float(p.get('plan_crowded_pick_s', 1.0))
-        self.model.tower_partial_cost = float(p.get('tower_partial_cost', 1.0))
+        self.model.tower_partial_cost = float(p.get('tower_partial_cost', 0.0))
         self.model.pick_factor = float(p.get('plan_pick_time_factor', 1.0))
         self.model.drop_factor = float(p.get('plan_drop_time_factor', 1.0))
         self.model.steal_tower_slack = float(p.get('plan_steal_tower_slack_s', 3.0))
@@ -133,17 +133,15 @@ class PlannerBrain(StrategyCore):
                 if sz and self.field.zone(sz).team != self.team:
                     if any(c > 0 for i, c in enumerate(st.stacks) if not _m.stacks[i].steal_zone):
                         return False
-            # a short flat load (< 3) from the door face is no pile instead of the door while boxes are
-            # still to be had (a stack of 3 anywhere, boxes on another face): towers / discard first
-            # (Max, 2026-11-28); late in the match the door is out of reach anyway
-            if (a[0] == 'drop' and a[2] == _m.flip_face and not st.vert[a[2]] and 0 < st.faces[a[2]] < _m.capacity
-                    and _m.zones[a[1]].shape == 'rect' and st.zbox[a[1]] == 0 and not st.door_used and st.door_zone < 0
-                    and _m.duration - st.t > self.short_pile_late
-                    and (any(c >= _m.capacity for c in st.stacks)
-                         or any(n > 0 for g, n in enumerate(st.faces) if g != a[2]))):
+            # a short load (< 3, flat or standing) from the door face may go to a wall of 1-2 boxes, a tower or a
+            # discard (Max, 2026-12-15) - only not into the door zone while the door is still possible
+            # (3 boxes for it from a stack; face 0 is free again after this drop). With the door out of
+            # reach (no time, no stack of 3, door used) the door zone is a wall like any other.
+            if (a[0] == 'drop' and a[2] == _m.flip_face and 0 < st.faces[a[2]] < _m.capacity
+                    and a[1] == door_zone_index(_m) and st.zbox[a[1]] == 0 and st.door_zone < 0
+                    and door_possible(_m, st)):
                 return False
             return _b(st, a)
-        self.short_pile_late = float(p.get('short_pile_late_s', 20.0))
         self.guard = guard
         self.threshold = float(p.get('points_threshold', 50.0))
         # P(points >= threshold) at or above this counts as safe enough: those plans are then ranked by
@@ -185,6 +183,13 @@ class PlannerBrain(StrategyCore):
         self.scout_wait = float(p.get('scout_wait_s', 2.0))
         self.scout_gain = float(p.get('scout_door_gain', 15.0))      # points a door adds over the wall it replaces
         self.scout_tcost = float(p.get('scout_time_cost', 0.4))      # viewpoint score: #stacks seen - this * eta (s)
+        # Steal look: the steal guard refuses enemy piles while a table stack P1-P10 is believed non-empty;
+        # if those stacks are only believed (no fresh sighting), go and look (door-scouting machinery)
+        self.steal_look_on = bool(p.get('scout_steal_on', True))
+        self.steal_look_from = float(p.get('scout_steal_from_s', 20.0))
+        self.steal_look_gain = float(p.get('scout_steal_gain', 12.0))        # points a freed steal adds (x 0.5), vs what the detour costs
+        self.steal_look_min = float(p.get('scout_steal_min_time_s', 25.0))   # after the look: steal pick + drop + home
+        self._steal_probe_t = -1e9
         self._look = None
         self._look_tried = {}
         self._look_fail_until = -1.0
@@ -199,6 +204,18 @@ class PlannerBrain(StrategyCore):
         self._pending = None
 
     # ------------------------------------------------------------ state
+    def _tower_src_idx(self):
+        """PlanState.tsrc: stack index the standing flip-face load was picked from (-1 once its
+        first tower is down, or when unknown). Mirrors core's _flip_src."""
+        if self._flip_src is None or self.faces[self.flip_face] <= 0:
+            return -1
+        return next((i for i, st in enumerate(self.model.stacks) if st.label == self._flip_src), -1)
+
+    def _tower_last_idx(self):
+        if self._tower_last is None or self._tower_src_idx() < 0:
+            return -1
+        return next((i for i, st in enumerate(self.model.zones) if st.label == self._tower_last), -1)
+
     def _plan_state(self, obs):
         m = self.model
         m.travel.set_node('cur', self.pose[:2])
@@ -238,7 +255,7 @@ class PlannerBrain(StrategyCore):
                          tuple(zbox), tuple(zvert), tuple(zkind), door_used, door_zone,
                          idx(self.dropped_log, m.zone_idx), idx(self.picked_log, m.stack_idx),
                          last=self._last_kind, dock_f=self._last_face, regrip_flip=self._regrip_flip_due(),
-                         head=self.pose[2])
+                         head=self.pose[2], tsrc=self._tower_src_idx(), tlast=self._tower_last_idx())
 
     def _swap_pick_face(self, acts, i, a):
         """Faces 1 and 2 both empty: pick with whichever turns less from where the robot faces NOW (the plan
@@ -551,14 +568,38 @@ class PlannerBrain(StrategyCore):
         return 'home', None
 
     def _loose_box(self, obs, acts):
-        """Loose boxes (sensor free boxes) on the way to the plan's next target: small detour and worth it."""
+        """Loose boxes (sensor free boxes). While the plan still picks a stack: only on the way to its
+        next target (small detour, worth it, not in the last 25 s). With no pick left in the plan
+        (nothing else to do, Max 2026-12-15): any loose box, whatever the distance - it frees the robot
+        to steal from the enemy drop zones - as long as pick + drop + home still fit in the time left."""
+        if not obs.active:
+            return None
         a = next((b for b in acts if b[0] in ('pick', 'drop', 'discard')), None)
-        if a is None or not obs.active or obs.time_left < 25.0:
+        nothing_else = not any(b[0] == 'pick' for b in acts)
+        if not nothing_else and (a is None or obs.time_left < 25.0):
             return None
         m = self.model
-        nxt = m.stacks[a[1]] if a[0] == 'pick' else m.zones[a[1]]
+        nxt = None
+        if a is not None:
+            nxt = m.stacks[a[1]] if a[0] == 'pick' else m.zones[a[1]]
         skip = {n for n, until in self._skip_until.items() if until > obs.t}
-        return self._free_box_on_the_way(obs.t, skip, nxt)
+        fb = self._free_box_on_the_way(obs.t, skip, nxt, nothing_else)
+        if fb is not None and nothing_else and not self._loose_box_fits(obs, fb):
+            self._skip_until[fb.name] = obs.t + 5.0       # too late for this one: do not ask again every tick
+            return None
+        return fb
+
+    def _loose_box_fits(self, obs, box):
+        """Time for: drive to the box, pick it (pick overhead + engage + per box), drive to the nearest
+        own zone, drop (overhead + drop time), drive home, plus `home_replan_margin_s`."""
+        m = self.model
+        m.travel.set_node('cur', self.pose[:2])
+        m.travel.set_node('F:box', (box.x, box.y))
+        n = max(1, int(round(self.belief.believed_count(box, obs.t))))
+        t = m.tt('cur', 'F:box') + m.pick_overhead * m.pick_factor + m.engage + n * m.per_box
+        t += min(m.tt('F:box', zn) + (m.drop_overhead + m.drop_time) * m.drop_factor + m.tt(zn, 'home')
+                 for zn in m.zone_nodes)
+        return obs.time_left >= t + self.home_margin
 
     def _order_towers(self, s0, acts, guard):
         """A run of consecutive tower drops (YC...) at the head of the plan, re-sorted into the
@@ -890,10 +931,10 @@ class PlannerBrain(StrategyCore):
             self._register_ban(z.name, dur, 'stuck_opp', t, (z.x, z.y))
             self._drop_retry_offset[z.name] = self._drop_retry_offset.get(z.name, 0) + 1
         else:
-            self._imposs[(z.name, side, self._sig())] = n
-            self.debug.say(f'{z.label}: stuck, nobody near: impossible while what we carry / the piles stay the same')
-            if n > 1:
-                self._drop_retry_offset[z.name] = self._drop_retry_offset.get(z.name, 0) + 1
+            # no 'impossible' ban on our own drop zones (Max, 2026-12-15): banning one kills every rule
+            # chain built on it (Y1 -> Y3 -> YC1 ...) for little gain - retry from another approach instead
+            self._drop_retry_offset[z.name] = self._drop_retry_offset.get(z.name, 0) + 1
+            self.debug.say(f'{z.label}: stuck, nobody near: retrying (no ban on our drop zones)')
 
     def _stuck_other(self, obs):
         if self.target_kind == 'look':
@@ -920,8 +961,9 @@ class PlannerBrain(StrategyCore):
         if obs.time_left <= m.tt('cur', 'home') + self.home_margin:
             return False
         if not self._obs_changed(obs):
-            self._last_plan_t = t                     # nothing new since the last plan: no search (CPU)
-            return False
+            if not self._steal_look_wanted(obs):
+                self._last_plan_t = t                 # nothing new since the last plan: no search (CPU)
+                return False
         self._incumbent = [('home',)]
         kind, obj = self._decide(obs)
         if kind == 'home':
@@ -985,6 +1027,11 @@ class PlannerBrain(StrategyCore):
         return out
 
     def _maybe_look(self, obs, s0, acts, guard):
+        """A look target (door endgame first, then the steal look) or None."""
+        look = self._maybe_look_door(obs, s0, acts, guard)
+        return look if look is not None else self._maybe_look_steal(obs, s0, acts, guard)
+
+    def _maybe_look_door(self, obs, s0, acts, guard):
         """Door endgame (A): the door (23 pts) is not built, there is time for it, we hold no usable
         stack and nothing is known to be full: drive to the viewpoint that sees the most uncertain
         stacks (stale belief, or enemy drop-zone piles once every P is gone), look, then replan."""
@@ -1009,6 +1056,12 @@ class PlannerBrain(StrategyCore):
         cand = self._scout_targets(obs, s0)
         if not cand:
             return None
+        return self._start_look(obs, s0, acts, guard, cand, self.scout_gain, self.door_min_time, 'door')
+
+    def _start_look(self, obs, s0, acts, guard, cand, gain, min_time, why):
+        """Pick the viewpoint for cand = [(stack idx, stack, p)], check time and what the detour costs
+        the plan against `gain`; start the look (returns the pose) or None."""
+        t, m = obs.t, self.model
         o = self._opp_xy()
         vp = self.viewpoints.best(self.pose[:2], self.pose[2], [c[1] for c in cand], m.travel.vmax,
                                   self.scout_tcost, avoid=o)
@@ -1019,20 +1072,77 @@ class PlannerBrain(StrategyCore):
         m.travel.set_node('cur', self.pose[:2])
         m.travel.set_node('V:look', (x, y))
         ta = m.tt('cur', 'V:look') + 1.0
-        # time: viewpoint + look + the door itself (pick, flip, Y5) + back home
-        need = ta + self.door_min_time + self.scout_margin
+        # time: viewpoint + look + what the look is for (door: pick, flip, Y5; steal: pick, drop) + back home
+        need = ta + min_time + self.scout_margin
         if obs.time_left < need or t + ta + m.tt('V:look', 'home') > m.duration:
             return None
-        # what the detour costs the plan we have vs what a door would add
+        # what the detour costs the plan we have vs what the look would add
         base, _ = self._replay_points(s0, acts, guard)
         slip, _ = self._replay_points(replace(s0, t=s0.t + ta, node='V:look'), acts, guard)
         p_full = max(c[2] for c in cand if c[1].name in names)
-        if self.scout_gain * p_full <= base - slip:
+        if gain * p_full <= base - slip:
             return None
-        self._look = {'x': x, 'y': y, 'th': th, 'names': names, 't0': t, 'phase': 'go', 'tw': None}
-        self.debug.say('look: scouting %s from (%.2f, %.2f) heading %.0f deg (eta %.1f s, p_full %.2f, plan loses %.0f)' % (
-            ','.join(self.field.stack(n).label for n in names), x, y, math.degrees(th), ta, p_full, base - slip))
+        self._look = {'x': x, 'y': y, 'th': th, 'names': names, 't0': t, 'phase': 'go', 'tw': None,
+                      'min_time': min_time}
+        self.debug.say('look (%s): scouting %s from (%.2f, %.2f) heading %.0f deg (eta %.1f s, p %.2f, plan loses %.0f)' % (
+            why, ','.join(self.field.stack(n).label for n in names), x, y, math.degrees(th), ta, p_full, base - slip))
         return (x, y, th)
+
+    # ------------------------------------------------- steal look
+    def _steal_look_targets(self, obs):
+        """Table stacks that block the steal guard on belief alone: [(idx, stack, p)] to go and look at.
+        [] when nothing blocks, nothing is worth stealing, or a blocker is confirmed full (the plan picks it)."""
+        m, t, b = self.model, obs.t, self.belief
+        if t < self.steal_look_from:
+            return []
+        banned = {n for n, u in self._skip_until.items() if u > t} | self._impossible_names()
+        fresh = lambda n, w: b._last_seen[n] > 0 and t - b._last_seen[n] <= w     # noqa: E731
+        worth = any(st.steal_zone and self.field.zone(st.steal_zone).team != self.team
+                    and (b._count[st.name] >= 0.5
+                         or (not fresh(st.name, self.steal_recheck_s) and self.steal_prior_boxes > 0 and t >= self.steal_prior_t))
+                    for st in m.stacks)
+        if not worth:
+            return []
+        mine, out = set(self.picked_log), []
+        for i, st in enumerate(m.stacks):
+            n = st.name
+            if st.steal_zone or n in mine or b._count[n] < 0.5:
+                continue
+            if n in banned:
+                continue
+            if fresh(n, self.scout_confirm):
+                return []                                       # confirmed full: pick it, no look needed
+            if self._look_tried.get(n, -99.0) > t - 15.0:
+                continue
+            out.append((i, st, 0.5))
+        return out
+
+    def _steal_look_time_ok(self, obs):
+        m = self.model
+        m.travel.set_node('cur', self.pose[:2])
+        return obs.time_left >= self.steal_look_min + self.scout_wait + self.home_margin + m.tt('cur', 'home') * 0.5
+
+    def _steal_look_wanted(self, obs):
+        """Cheap trigger for _watch_home: a parked / homing robot with time left and uncertain blockers
+        re-plans (at most every 3 s) so that _maybe_look_steal can send it to look."""
+        if (not self.scout_on or not self.steal_look_on or self._look_fail_until > obs.t
+                or obs.t - self._steal_probe_t < 3.0 or not self._steal_look_time_ok(obs)):
+            return False
+        self._steal_probe_t = obs.t
+        return bool(self._steal_look_targets(obs))
+
+    def _maybe_look_steal(self, obs, s0, acts, guard):
+        """The steal guard blocks enemy piles because some P stack is only believed non-empty: look at
+        those stacks (an empty one frees the steal; a full one gets picked by the plan)."""
+        t, m = obs.t, self.model
+        if (not self.scout_on or not self.steal_look_on or self.viewpoints is None or self._look_fail_until > t
+                or any(self.vertical) or s0.faces[0] > 0 or s0.vert[0] or (acts and acts[0][0] in ('flip', 'regrip'))
+                or not self._steal_look_time_ok(obs)):
+            return None
+        cand = self._steal_look_targets(obs)
+        if not cand:
+            return None
+        return self._start_look(obs, s0, acts, guard, cand, self.steal_look_gain, self.steal_look_min, 'steal')
 
     def _look_done(self, obs, why):
         L = self._look
@@ -1054,8 +1164,8 @@ class PlannerBrain(StrategyCore):
             return Command()
         m = self.model
         m.travel.set_node('cur', self.pose[:2])
-        if obs.time_left < m.tt('cur', 'home') + self.home_margin + self.door_min_time:
-            return self._look_done(obs, 'no time left for a door')
+        if obs.time_left < m.tt('cur', 'home') + self.home_margin + L.get('min_time', self.door_min_time):
+            return self._look_done(obs, 'no time left')
         if all(self.belief._last_seen[n] > L['t0'] for n in L['names']):
             return self._look_done(obs, 'all seen')
         self.debug.state = 'look'

@@ -10,6 +10,10 @@ to B/BC for blue):
   {door_only_in: [Y5]}                   # door posts (vertical boxes in a rect zone) only here:
                                           # the lid needs an un-flip, which only works inside the castle
   {first_drop_in: [Y1, Y2]}              # the match's first drop must be one of these
+  {tower_start: {P1: YC1, P2: YC4}}       # a standing flip-face load picked from this stack makes its
+                                          # first tower drop at that circle (swept from its end, Max)
+  {zone: YC2, closes: Y3}                # Y3 must not be dropped once YC2 holds a box (its drop would hit it);
+                                          # YC2 itself needs no Y3 first - Y3 is just given up if YC2 goes first
   {zone: Y5, last: true, only_face_loaded: true}
                                           # last drop of the match; nothing but 'home' after it;
                                           # entered with only the dropping face loaded (36 cm corridor)
@@ -26,9 +30,16 @@ def build_guard(model, rules):
 
     labels = {s.label: i for i, s in enumerate(model.stacks)}
     seq, req, last, alone, first_ok, door_ok, pinned = [], [], [], [], set(), set(), set()
+    tower_start = {}        # stack index -> zone index of the first tower of a load picked from it
+    closes = []             # (wall zone, circle zone): the wall may not be dropped once the circle holds a box
     any_req = []            # (zone, {zones}): at least one of them dropped first
     pick_req = []           # (stack index, {stack indices that must be gone first})
+    late_req = []           # (zone, {zones}, s per missing zone): needed first unless there is no time left to build them
     for r in rules or []:
+        if 'requires_dropped_unless_late' in r:
+            late_req.append((zi(r['zone']), {zi(x) for x in r['requires_dropped_unless_late']},
+                             float(r.get('wall_time_s', 12.0))))
+            continue
         if 'stack' in r:
             pick_req.append((labels[r['stack']], {labels[x] for x in r.get('requires_picked', [])}))
             continue
@@ -37,6 +48,9 @@ def build_guard(model, rules):
             continue
         if 'door_only_in' in r:
             door_ok |= {zi(x) for x in r['door_only_in']}
+            continue
+        if 'tower_start' in r:
+            tower_start.update({labels[k]: zi(v) for k, v in r['tower_start'].items()})
             continue
         if 'first_drop_in' in r:
             first_ok |= {zi(x) for x in r['first_drop_in']}
@@ -47,6 +61,8 @@ def build_guard(model, rules):
         if 'requires_dropped' in r or 'requires_picked' in r:
             req.append((z, {zi(x) for x in r.get('requires_dropped', [])},
                         {labels[x] for x in r.get('requires_picked', [])}))
+        if 'closes' in r:
+            closes.append((zi(r['closes']), z))
         if 'requires_any_dropped' in r:
             any_req.append((z, {zi(x) for x in r['requires_any_dropped']}))
         if r.get('last'):
@@ -58,6 +74,10 @@ def build_guard(model, rules):
     # Circles that need a flip-face-pinned stack picked first: standing boxes on the flip face
     # block that pick, so for them such a circle is not a tower option (plan_state._unflip_ok).
     model.circle_needs_flip_pick = {z: need_p & pinned for z, _nd, need_p in req if need_p & pinned}
+    # unlock rules as data for the planner's potential (planner._unlockable): zone -> (zones that must be
+    # dropped, stacks that must be gone) and zone -> {zones, one of which must be dropped first}
+    model.zone_reqs = {z: (nd, np_) for z, nd, np_ in req}
+    model.zone_any_reqs = {z: need for z, need in any_req}
 
     def guard(s, a):
         kind = a[0]
@@ -88,12 +108,38 @@ def build_guard(model, rules):
             z = a[1]
             if first_ok and not d and z not in first_ok:
                 return False
+            if (tower_start and a[2] == flip_face and s.tsrc in tower_start
+                    and model.zones[z].shape == 'circle'):
+                # swept from the end the load's stack is at, never back over a standing box:
+                # first tower at that end, then only further along the sweep
+                st = tower_start[s.tsrc]
+                if s.tlast < 0:
+                    if z != st:
+                        return False
+                else:
+                    sgn = 1 if int(model.zone_label[st][-1]) == 1 else -1
+                    # the next circle along the sweep that is still free (built ones are skipped)
+                    nums = {int(model.zone_label[i][-1]): i for i in range(len(model.zones))
+                            if model.zones[i].shape == 'circle'}
+                    k = int(model.zone_label[s.tlast][-1]) + sgn
+                    while k in nums and s.zbox[nums[k]] > 0:
+                        k += sgn
+                    if nums.get(k) != z:
+                        return False
             if z in alone and sum(s.faces) != s.faces[a[2]]:
                 return False
             if door_ok and s.vert[a[2]] and model.zones[z].shape == 'rect' and z not in door_ok:
                 return False
+            for wall, circ in closes:
+                if z == wall and s.zbox[circ] > 0:
+                    return False
             for zone, need in any_req:
                 if z == zone and not (need & set(d)):
+                    return False
+            for zone, need, per in late_req:
+                # waived only when the missing walls no longer fit in the time left (Max, 2026-12-15)
+                miss = need - set(d)
+                if z == zone and miss and model.duration - s.t >= per * len(miss):
                     return False
             for zone, need_d, need_p in req:
                 # `requires_picked`: the stack is gone, whoever took it (us or the opponent)

@@ -139,7 +139,6 @@ strategy_node:
     free_box_min_count: 2
     free_box_single_detour_m: 0.15   # a single box only below this detour
     free_box_max_m: 2.5
-    short_pile_late_s: 20.0   # PlannerBrain: below this time left a short pile instead of the door is allowed
 
     # Search planner (planner_brain.PlannerBrain) - ignored by StrategyCore.
     use_scenarios: true
@@ -182,7 +181,8 @@ strategy_node:
     plan_depth: 26                # a full match (15 cut plans off before the door); costs no more time:
                                   # the search ends when every line has run out of match time
     plan_pot_door_w: 1.5          # beam ranking: share of the door's 23 pts credited while it is still possible
-    plan_pot_tower_w: 0.7         # ... and of a tower's 6 pts per free circle (door / towers first, Max)
+    plan_pot_tower_w: 1.0         # ... and of a tower's 6 pts per free circle (door / towers first, Max). Was 0.7; 1.0 = every
+                                  # still-buildable tower (YC4 too) counts fully, so plans reaching 4 towers win over 3
     planner_blocked_timeout_s: 2.5   # give up on a stuck target and replan (the rule brain never does; was 8)
     # Pick watchdog: drop a pick target as soon as the opponent is AT that stack or clearly heading
     # there first (tight on purpose: neighbour stacks are 0.5 m apart), or the camera sees it empty.
@@ -223,8 +223,9 @@ strategy_node:
     plan_steal_tower_slack_s: 3.0 # a tower built from a stolen stack before the door: the plan keeps this much more
                                   # spare time (running late after it costs the door, Max)
     plan_crowded_pick_s: 1.0      # extra time to pick a stack docked next to another full one (P3/P7 by P5, P4/P8 by P6)
-    tower_partial_cost: 1.0       # points per tower drop per box of room left on the 2 other faces while stacks remain
-                                  # (Max: towers are a long trip - fill the faces first); 0 = off
+    tower_partial_cost: 0.0       # points per tower drop per box of room left on the 2 other faces while stacks remain
+                                  # (was 1.0, 'fill the faces first'; Max 2026-12-15: prefer tower drops whenever legal,
+                                  # aim for all 4 towers incl. YC4, so no penalty); 0 = off
     flip_heading_tol_deg: 30.0    # flip in the Y5 flip area only when already facing the next drop's dock this closely
     idle_evidence_after_s: 3.0    # opponent still at its start pose after this -> strong evidence for 'idle'...
     idle_still_m: 0.15            # ... while it has never been seen farther than this from it
@@ -261,8 +262,13 @@ strategy_node:
       - {zone: YC4, requires_dropped: [Y2, Y4], requires_picked: [P2]}
       # Towers swept from an end (Max): P1 load YC1 -> YC2 -> YC3 (right, centre, left box),
       # P2 load YC4 -> YC3 -> YC2 (left, centre, right) - never back over a standing box
+      - {tower_start: {P1: YC1, P2: YC4}}   # a standing load from P1 starts at YC1, from P2 at YC4 (else the wrong box drops first)
       - {zone: YC2, requires_any_dropped: [YC1, YC3]}   # next to a built tower: swept from an end, no gap (Max: YC1 then YC3 before YC2 was seen)
-      - {zone: YC2, requires_dropped: [Y3]}     # Y3 first: its drop right next to a standing YC2 box risks hitting it (Max)
+      # YC2 and YC3 only once Y1 and Y3 are built (Max, 2026-12-15): standing YC2/YC3 boxes first left the
+      # robot stuck on its way to Y1 for the rest of the match. Waived only when the missing walls no longer
+      # fit in the time left (wall_time_s per missing wall). Y3 itself needs Y1. Replaces 'closes: Y3'.
+      - {zone: YC2, requires_dropped_unless_late: [Y1, Y3], wall_time_s: 12.0}
+      - {zone: YC3, requires_dropped_unless_late: [Y1, Y3], wall_time_s: 12.0}
       - {zone: YC3, requires_any_dropped: [YC2, YC4]}
       - {zone: Y5, last: true, only_face_loaded: true}
       # Pick order (Max): a centre stack before the two edge stacks it crowds - a loaded robot

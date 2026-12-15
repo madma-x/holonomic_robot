@@ -23,8 +23,11 @@ def test_door_load_of_two_builds_towers_else_discard_else_short_pile():
     kind, z = b._decide(obs)
     assert (kind, z.label) == ('drop', 'YC3')            # two circles free: a tower each
     b.belief._zone_count[name['YC3']] = 1
+    z = b._short_door_load(0)                            # YC4 only (Y2 + Y4 built): a partial tower, the leftover box re-plans
+    assert z.label == 'YC4'
+    b.belief._zone_count[name['YC4']] = 1
     b.belief._zone_count[name['Y2']] = 0
-    z = b._short_door_load(0)                            # one circle only, nothing left to fetch, other faces empty
+    z = b._short_door_load(0)                            # no circle left, nothing left to fetch, other faces empty
     assert b._door_label_of(z) and b._drop_face == 0     # a short pile in the door zone instead of the door
     b.belief._count[next(iter(b.belief._count))] = 3.0   # a stack of 3 is believed available
     z = b._short_door_load(0)

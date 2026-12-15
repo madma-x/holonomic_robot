@@ -19,6 +19,67 @@ DOOR_MIN_TIME = 15.0      # s left needed for the door (pick + flip + posts + un
 TOWER_TIME = 4.0          # s per tower
 
 
+def door_zone_index(m):
+    """Index of the zone the door is built in (the rect zone labelled ...5), cached on the model."""
+    zi = getattr(m, '_door_zi', None)
+    if zi is None:
+        zi = next((i for i, z in enumerate(m.zones) if z.shape == 'rect' and z.label.endswith('5')), -1)
+        m._door_zi = zi
+    return zi
+
+
+def door_possible(m, s):
+    """Can the door still be built from s? Not used yet, door zone still free (or already its posts),
+    more than DOOR_MIN_TIME left, and 3 boxes for it: on the flip face or in a stack / steal pile
+    (a short flip-face load has to go first, then a stack of 3 is picked onto the empty face)."""
+    zi = door_zone_index(m)
+    ff = m.flip_face
+    return (zi >= 0 and not s.door_used and (s.zbox[zi] == 0 or s.door_zone == zi)
+            and m.duration - s.t > DOOR_MIN_TIME
+            and (s.faces[ff] >= m.capacity or any(c >= m.capacity for c in s.stacks)))
+
+
+def _unlockable_circles(m, s, blocked, t_left):
+    """Free circle zones (no box, dock not blocked) whose drop rules are met or can still be met: the zones
+    that must be dropped first are built or still empty, the stacks that must be gone are picked by us or
+    still on the table (a stack the opponent emptied can no longer feed the tower), and the missing
+    drops / picks fit in the time left (TOWER_TIME each). Cheap: it only reads the rule tables
+    rules.build_guard stored on the model (zone_reqs, zone_any_reqs)."""
+    reqs, any_reqs = getattr(m, 'zone_reqs', {}), getattr(m, 'zone_any_reqs', {})
+    dropped, picked = set(s.dropped), set(s.picked)
+    ok = []
+    for i, z in enumerate(m.zones):
+        if z.shape != 'circle' or s.zbox[i] != 0 or i in blocked:
+            continue
+        miss = 0
+        if i in reqs:
+            need_d, need_p = reqs[i]
+            for w in need_d:
+                if w in dropped:
+                    continue
+                if s.zbox[w] != 0:
+                    miss = None                  # a zone that is not ours to drop in any more
+                    break
+                miss += 1
+            if miss is not None:
+                for p in need_p:
+                    if p in picked:
+                        continue
+                    if s.stacks[p] <= 0:
+                        miss = None              # gone and not picked by us: it can never feed this tower
+                        break
+                    miss += 1
+        if miss is None or t_left - 6.0 < TOWER_TIME * (1 + miss):
+            continue
+        ok.append(i)
+    # circles swept from an end (YC2 / YC3): need a neighbouring circle built or buildable
+    for i in list(ok):
+        need = any_reqs.get(i)
+        if need and not (need & dropped) and not (need & set(ok)) and not any(s.zbox[j] > 0 for j in need):
+            ok.remove(i)
+    return ok
+
+
 def _potential(m, s, credit_h, credit_v):
     """Optimistic points still reachable from s (beam ranking only, never a plan's value)."""
     sc, ff = m.scoring, m.flip_face
@@ -44,7 +105,7 @@ def _potential(m, s, credit_h, credit_v):
     blocked = set()
     for d in s.discarded:
         blocked |= m.discard_blocks.get(d, set())
-    free = sum(1 for i, z in enumerate(m.zones) if z.shape == 'circle' and s.zbox[i] == 0 and i not in blocked)
+    free = sum(1 for i in _unlockable_circles(m, s, blocked, t_left))
     n_t = min(free, max(0, int((t_left - 6.0) / TOWER_TIME)))
     # standing boxes are worth more only as towers still to build: flipping early must not look good
     # by itself (Max: P8 flipped at 10 s, un-flipped at 20 s for a wall)
